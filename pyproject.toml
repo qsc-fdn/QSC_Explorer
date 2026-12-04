@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qsc-explorer"
+version = "0.1.0"
+description = "Read-only HTML explorer for a QSC node's public gRPC API"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "flask>=2.3",
+  "waitress>=2.1",
+  "pyyaml>=6",
+  "grpcio>=1.60",
+]
+# The explorer reads the chain through the node's generated gRPC stubs and uses
+# its crypto/transaction classes for the wallet pages, so the qsc node package
+# has to be importable as well. It is not published to a package index, which is
+# why it is not listed here: install it from a checkout with
+#   pip install -e ../QSC_node
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+qsc-explorer = "qsc_explorer.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+qsc_explorer = ["assets/*.js"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

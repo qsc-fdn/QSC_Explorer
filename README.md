@@ -1,0 +1,70 @@
+# QSC explorer
+
+Read-only web explorer for a QSC node. It speaks only to the node's public gRPC
+API (`qsc.PublicAPI`, loopback `127.0.0.1:19009` by default), renders the chain as
+HTML with a Flask/waitress app, and serves a small JSON API for the local node
+publisher.
+
+It was extracted from the `QSC_node` repository, which no longer ships a
+dashboard.
+
+## Layout
+
+```
+src/qsc_explorer/app.py     Flask app, pages, JSON API, CLI (python -m qsc_explorer)
+src/qsc_explorer/i18n.py    Chinese localisation applied at the response boundary
+tests/test_app.py           page/JSON/CSRF tests against a mocked gRPC stub
+deploy/nodes.yml            cloud inventory (the Peers page of the Oracle explorer)
+deploy/nodes.local.yml      local inventory (explorer run on the Mac)
+tools/deploy_explorer.sh    sync + restart the Oracle container
+tools/qsc_explorer_reconcile.sh  cron watchdog: reattach after a node netns change
+```
+
+## Dependency on the node package
+
+The explorer reads chain state through the node's generated gRPC stubs and uses
+its crypto and transaction classes for the wallet pages, so `qsc` must be
+importable. The node package is not published to a package index; install it from
+a checkout:
+
+```sh
+python -m venv .venv && . .venv/bin/activate
+pip install -e ../QSC_node -e '.[test]'
+```
+
+## Run locally
+
+```sh
+qsc-explorer --rpc-host 127.0.0.1 --rpc-port 19109 \
+  --nodes deploy/nodes.local.yml --port 8080
+# or
+python -m qsc_explorer --rpc-host 127.0.0.1 --rpc-port 19109 \
+  --nodes deploy/nodes.local.yml --port 8080
+```
+
+`--nodes` takes the inventory to label the Peers page; `--config` takes the
+node's `config.yml` to show the consensus mode; `--allow-wallet-create` enables
+the wallet page. `?lang=zh` (or the `qsc-lang` cookie, or `Accept-Language`)
+switches the UI to Chinese.
+
+## Tests
+
+```sh
+python -m pytest -q
+```
+
+## Deploy to the Oracle host (validator-f)
+
+```sh
+tools/deploy_explorer.sh              # sync source, recreate the container, verify
+tools/deploy_explorer.sh --no-restart # sync only
+tools/deploy_explorer.sh --status
+```
+
+The container shares the node's network namespace (`--network container:qsc-node`,
+because the node's gRPC only listens on loopback inside it) and reuses the node's
+published 8080 port. It runs the same image as the running node, with this
+project's source bind-mounted read-only at `/opt/qsc-explorer/src`, so a code
+change needs no image build. `QSC_ORACLE_HOST`, `QSC_ORACLE_USER`,
+`QSC_ORACLE_KEY` and `QSC_NODES_FILE` override the defaults, and
+`QSC_NODES_PUSH_TOKEN` is passed into the container for `/api/nodes/status`.
