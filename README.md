@@ -6,14 +6,37 @@ HTML with a Flask/waitress app, and serves a small JSON API for the local node
 publisher.
 
 It was extracted from the `QSC_node` repository, which no longer ships a
-dashboard.
+dashboard. It lives at <https://github.com/qsc-fdn/QSC_Explorer>.
+
+## Pages
+
+| Route | Shows |
+| --- | --- |
+| `/` | Node state, height/finality, TPS and block-time charts |
+| `/blocks` | Recent block headers, newest first |
+| `/block/<height>` | One block: header fields, proposer, reward, its transactions |
+| `/transactions` | Recent confirmed transactions |
+| `/tx/<hash>` | One transaction: status, block, addresses, amount, fee, size |
+| `/unconfirmed` | Transactions still waiting in the mempool |
+| `/richlist` | Largest balance holders, built in the background |
+| `/peers` | Live peers, plus the node inventory and the local push feed |
+| `/staking` | Finality health, local validator state, stake/unstake/withdraw |
+| `/wallet` | Address lookup, wallet create/import, transfer (keys stay in the browser) |
+
+Block heights and transaction hashes link to their pages, and the search box
+(`/search?q=`) resolves a block height, a transaction hash, a block hash (to its
+height) or a Q address. A value of up to 10 digits is read as a height, because a
+64-character hex hash can be all digits.
+
+`/api/stats` returns the status page's data as JSON; `/api/nodes/status` accepts
+the peer-status pushes described under *Deploy*.
 
 ## Layout
 
 ```
 src/qsc_explorer/app.py     Flask app, pages, JSON API, CLI (python -m qsc_explorer)
 src/qsc_explorer/i18n.py    Chinese localisation applied at the response boundary
-tests/test_app.py           page/JSON/CSRF tests against a mocked gRPC stub
+tests/test_app.py           page/JSON/CSRF/detail-page/search tests, mocked gRPC stub
 deploy/nodes.yml            cloud inventory (the Peers page of the Oracle explorer)
 deploy/nodes.local.yml      local inventory (explorer run on the Mac)
 tools/deploy_explorer.sh    sync + restart the Oracle container
