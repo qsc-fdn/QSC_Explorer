@@ -28,10 +28,10 @@ Block heights and transaction hashes link to their pages, and the search box
 height) or a Q address. A value of up to 10 digits is read as a height, because a
 64-character hex hash can be all digits.
 
-Creating, importing and spending from a wallet is a separate app,
-[`QSC_wallet`](https://github.com/qsc-fdn/QSC_wallet); keys never leave its
-browser. `--wallet-url` (or `QSC_WALLET_URL`) links an address page to it, and
-`/wallet?address=…` redirects to `/address` so old links keep working.
+Creating, importing and spending from a wallet is a separate app, `QSC_wallet`
+(a sibling checkout); keys never leave its browser. `--wallet-url` (or
+`QSC_WALLET_URL`) links an address page to it, and `/wallet?address=…` redirects
+to `/address` so old links keep working.
 
 `/api/stats` returns the status page's data as JSON; `/api/nodes/status` accepts
 the peer-status pushes described under *Deploy*.
