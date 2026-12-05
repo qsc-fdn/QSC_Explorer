@@ -1,0 +1,36 @@
+# Node inventory shown on the explorer's Peers page.
+#
+# Copy this to deploy/nodes.yml and fill in your own addresses. deploy/nodes.yml
+# is untracked on purpose: it holds host IPs, which do not belong in a public
+# repository. Every field is optional except `name`.
+#
+#   ip           address shown in the IP column (public/NAT address)
+#   endpoint     P2P address the explorer can dial, or observe in peer stats
+#   api          gRPC address; omit when it is not reachable from the explorer
+#   observed_ip  public source IP the cloud sees for a NATed node
+#   dials_cloud  the local node that opens the outbound connection
+#   self         the node this explorer instance queries
+#   status       free-text state for nodes that cannot be reached directly
+nodes:
+  - name: validator-a
+    role: local validator
+    ip: 203.0.113.10
+    endpoint: 127.0.0.1:19001
+    api: 127.0.0.1:19009
+
+  - name: validator-b
+    role: local hub / cloud dialer
+    ip: 203.0.113.10
+    dials_cloud: true
+    endpoint: 127.0.0.1:19101
+    observed_ip: 203.0.113.10
+    api: 127.0.0.1:19109
+    self: true
+
+  - name: validator-e
+    role: cloud
+    endpoint: node-e.example.net:19001
+
+  - name: validator-f
+    role: cloud
+    endpoint: node-f.example.net:19001
