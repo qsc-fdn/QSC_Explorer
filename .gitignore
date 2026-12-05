@@ -7,8 +7,7 @@ build/
 dist/
 .DS_Store
 
-# Account-specific deploy values and host inventories (see deploy/nodes.example.yml)
+# Local run inventory (see deploy/nodes.example.yml); deployment values and the
+# cloud inventory live in the QSC_deploy project.
 .env
-deploy/host.env
-deploy/nodes.yml
 deploy/nodes.local.yml

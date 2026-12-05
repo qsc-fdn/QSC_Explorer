@@ -34,7 +34,7 @@ Creating, importing and spending from a wallet is a separate app, `QSC_wallet`
 to `/address` so old links keep working.
 
 `/api/stats` returns the status page's data as JSON; `/api/nodes/status` accepts
-the peer-status pushes described under *Deploy*.
+the peer-status pushes sent by the local nodes.
 
 ## Layout
 
@@ -42,10 +42,8 @@ the peer-status pushes described under *Deploy*.
 src/qsc_explorer/app.py     Flask app, pages, JSON API, CLI (python -m qsc_explorer)
 src/qsc_explorer/i18n.py    Chinese localisation applied at the response boundary
 tests/test_app.py           page/JSON/address/detail-page/search tests, mocked gRPC stub
-deploy/nodes.yml            cloud inventory (the Peers page of the Oracle explorer)
 deploy/nodes.local.yml      local inventory (explorer run on the Mac)
-tools/deploy_explorer.sh    sync + restart the Oracle container
-tools/qsc_explorer_reconcile.sh  cron watchdog: reattach after a node netns change
+deploy/nodes.example.yml    inventory format for a local run
 ```
 
 ## Dependency on the node package
@@ -81,18 +79,12 @@ page at the wallet app. `?lang=zh` (or the `qsc-lang` cookie, or
 python -m pytest -q
 ```
 
-## Deploy to the Oracle host (validator-f)
+## Deploy
 
-```sh
-tools/deploy_explorer.sh              # sync source, recreate the container, verify
-tools/deploy_explorer.sh --no-restart # sync only
-tools/deploy_explorer.sh --status
-```
-
-The container shares the node's network namespace (`--network container:qsc-node`,
-because the node's gRPC only listens on loopback inside it) and reuses the node's
-published 8080 port. It runs the same image as the running node, with this
-project's source bind-mounted read-only at `/opt/qsc-explorer/src`, so a code
-change needs no image build. `QSC_ORACLE_HOST`, `QSC_ORACLE_USER`,
-`QSC_ORACLE_KEY` and `QSC_NODES_FILE` override the defaults, and
-`QSC_NODES_PUSH_TOKEN` is passed into the container for `/api/nodes/status`.
+Deployment lives in the `QSC_deploy` project, next to the node deployer:
+`docs/explorer-deployment.md` there covers the Oracle (`validator-f`) and GCP
+targets, the container shape, the cron netns watchdog, the firewall and the
+verification curls. Its `tools/deploy_explorer.sh` deploys this tree's
+`src/qsc_explorer` (sibling checkout, or `QSC_EXPLORER_DIR`), keeps the cloud
+inventory in `QSC_deploy/deploy/nodes.yml`, and is also reachable as
+`./qscdeploy explorer`.

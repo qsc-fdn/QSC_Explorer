@@ -1,8 +1,9 @@
 # Node inventory shown on the explorer's Peers page.
 #
-# Copy this to deploy/nodes.yml and fill in your own addresses. deploy/nodes.yml
-# is untracked on purpose: it holds host IPs, which do not belong in a public
-# repository. Every field is optional except `name`.
+# Copy this to deploy/nodes.local.yml for a local run and fill in your own
+# addresses; the cloud explorer's inventory (QSC_deploy/deploy/nodes.yml) uses
+# the same format. The file is untracked on purpose: it holds host IPs, which do
+# not belong in a public repository. Every field is optional except `name`.
 #
 #   ip           address shown in the IP column (public/NAT address)
 #   endpoint     P2P address the explorer can dial, or observe in peer stats
