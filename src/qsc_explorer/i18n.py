@@ -21,7 +21,7 @@ MESSAGES = {'zh': {
     # Layout, navigation and footer.
     'Status': '状态', 'Blocks': '区块', 'Transactions': '交易',
     'Unconfirmed': '未确认', 'Rich list': '富豪榜', 'Peers': '节点',
-    'Staking': '质押', 'Wallet': '钱包', 'Explorer': '浏览器',
+    'Staking': '质押', 'Explorer': '浏览器',
     'Network': '网络', 'PoS network': 'PoS 网络',
     'Read-only · Quantum Safe Coin': '只读 · 量子安全币',
     'Search Q address': '搜索 Q 地址', 'Search address': '搜索地址',
@@ -102,57 +102,14 @@ MESSAGES = {'zh': {
     'No node listed in the inventory is running on this machine (a loopback API port that answers). Start the nodes here, or run the explorer next to them, to manage staking.':
         '清单中的节点没有任何一个运行在本机上（无响应的回环 API 端口）。'
         '请在本机启动节点，或在节点旁运行浏览器，才能管理质押。',
-    # Wallet page.
-    'Look up an address': '查询地址', 'Look up': '查询', 'Create': '创建',
-    'Import': '导入', 'Transfer': '转账',
-    'Check balance, stake and transaction activity.': '查看余额、质押与交易记录。',
+    # Address page.
+    'Look up an address': '查询地址', 'Look up': '查询',
+    'Check balance, stake and transaction activity. Keys and transfers live in the separate QSC wallet app.':
+        '查看余额、质押与交易记录。密钥与转账已移至独立的 QSC 钱包应用。',
     'Q address or hex': 'Q 地址或十六进制', 'Nonce': '随机数',
     'Unbonding height': '解锁高度', 'Transaction count': '交易数',
-    'Create wallet': '创建钱包',
-    'Generates a wallet and downloads it. It is not stored on the server.':
-        '生成钱包并直接下载，服务器不会保存。',
-    'Signature scheme': '签名方案', 'Passphrase (optional)': '口令（可选）',
-    'Encrypt the wallet file': '加密钱包文件',
-    'Create & download': '创建并下载',
-    'Back up the downloaded file and passphrase.': '请备份下载的文件和口令。',
-    'Wallet creation is disabled. Restart qsc-dashboard with <code>--allow-wallet-create</code> to enable it.':
-        '钱包创建已禁用。使用 <code>--allow-wallet-create</code> 重启 qsc-dashboard 即可启用。',
-    'Wallet creation is disabled.': '钱包创建已禁用。',
-    'Invalid CSRF token.': 'CSRF 令牌无效。',
-    'Unsupported signature scheme.': '不支持的签名方案。',
-    'Import wallet': '导入钱包',
-    'Parsed in your browser; keys are never uploaded or stored.':
-        '在浏览器内解析，密钥不会上传或存储。',
-    'Choose a wallet.json file': '选择 wallet.json 文件',
-    'Wallet passphrase (encrypted files only)': '钱包口令（仅加密文件）',
-    'Leave blank for unencrypted wallets': '未加密钱包请留空',
-    'or import a private key': '或导入私钥',
-    'Secret key (hex)': '私钥（十六进制）',
-    'Paste the hex secret key (hexseed)': '粘贴十六进制私钥（hexseed）',
-    'Import private key': '导入私钥',
-    'Sign & send from an imported ML-DSA or SLH-DSA wallet. Signing happens in your browser.':
-        '从导入的 ML-DSA 或 SLH-DSA 钱包签名发送，签名在浏览器内完成。',
-    'From address': '发送地址', 'Recipient': '收款地址',
-    'Wallet passphrase (encrypted)': '钱包口令（加密钱包）',
-    'Only for encrypted wallets': '仅加密钱包需要',
-    # Wallet JavaScript: imported-address table, export and unlock.
-    'Unlock': '解锁', 'unsupported scheme': '不支持的方案', 'view only': '仅查看',
-    'Loading...': '加载中…', 'Export wallet': '导出钱包',
-    'Saves wallet.json on this computer; nothing is sent to the server.':
-        '将 wallet.json 保存到本机，不会发送到服务器。',
-    'Imported addresses': '已导入地址', 'Scheme': '方案', 'error': '错误',
-    ' (locked)': '（已锁定）', ' (unsupported)': '（不支持）',
-    '(no imported address with key material)': '（没有带密钥材料的导入地址）',
-    'Unlock every address before exporting.': '导出前请先解锁所有地址。',
-    'Exported ': '已导出 ', ' address': ' 个地址', 'es': '',
-    ' (encrypted; the passphrase is needed to re-import).': '（已加密，重新导入时需要口令）。',
-    'Enter the wallet passphrase above, then click Unlock.': '请在上方输入钱包口令，再点击“解锁”。',
-    'unlock helper not loaded': '解锁组件未加载',
-    'wrong passphrase or corrupted wallet': '口令错误或钱包已损坏',
-    'Could not unlock: ': '无法解锁：',
-    'No addresses found in this wallet file.': '该钱包文件中没有地址。',
-    'Could not parse this wallet file: ': '无法解析该钱包文件：',
-    # Transfer and staking JavaScript.
+    'Open in wallet': '在钱包中打开',
+    # Staking JavaScript.
     'Import a wallet first.': '请先导入钱包。',
     'Unsupported signature scheme: ': '不支持的签名方案：',
     'Enter the wallet passphrase to sign with this encrypted address.':
@@ -210,7 +167,6 @@ PATTERNS = {'zh': [
     (re.compile(r'^updated (.+)$'), r'更新于 \1'),
     (re.compile(r'^RPC unavailable: (.+)$'), r'RPC 不可用：\1'),
     (re.compile(r'^Finality data unavailable: (.+)$'), r'最终确认数据不可用：\1'),
-    (re.compile(r'^Wallet creation failed: (.+)$'), r'钱包创建失败：\1'),
     (re.compile(r'^(\d+) bonded of (\d+) registered$'), r'已质押 \1 / 注册 \2'),
     (re.compile(r'^(\d+) of (\d+)$'), r'\1 / \2'),
     (re.compile(r'^(\d+) \((.+)\)$'), r'\1（\2）'),

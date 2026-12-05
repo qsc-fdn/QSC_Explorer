@@ -1,8 +1,6 @@
 # coding=utf-8
 # Distributed under the MIT software license, see the accompanying
 # file LICENSE or http://www.opensource.org/licenses/mit-license.php.
-import re
-import tempfile
 from unittest import TestCase
 from unittest.mock import Mock
 
@@ -33,24 +31,35 @@ class TestDashboard(TestCase):
             finalized_height=10)
         return stub
 
-    def test_wallet_creation_requires_csrf_and_downloads_wallet(self):
-        with tempfile.TemporaryDirectory() as directory:
-            app = create_app(self._stub(), wallet_dir=directory, allow_wallet_create=True)
-            app.testing = True
-            client = app.test_client()
-            page = client.get('/wallet')
-            token = re.search(rb'name="csrf" value="([^"]+)"', page.data).group(1).decode()
-            forbidden = client.post('/wallet/create', data={
-                'csrf': 'wrong', 'scheme': 'ml_dsa_44', 'passphrase': ''})
-            self.assertEqual(403, forbidden.status_code)
-            created = client.post('/wallet/create', data={
-                'csrf': token, 'scheme': 'ml_dsa_44', 'passphrase': ''})
-            self.assertEqual(200, created.status_code)
-            self.assertEqual('attachment', created.headers['Content-Disposition'].split(';')[0])
-            wallet = created.get_json()
-            self.assertEqual(1, len(wallet['addresses']))
-            # The wallet exists only in the download; nothing is kept on disk.
-            self.assertFalse((__import__('pathlib').Path(directory) / 'wallet.json').exists())
+    def test_address_page_is_read_only_and_wallet_url_is_optional(self):
+        stub = self._stub()
+        stub.GetOptimizedAddressState.return_value = Mock(state=Mock(
+            balance=1500000000, nonce=4, staked_balance=0, unbonding_balance=0,
+            unbonding_height=0, transaction_hash_count=3))
+        address = 'Q' + '11' * 64
+        app = create_app(stub, refresh_seconds=0, wallet_url='https://wallet.example')
+        app.testing = True
+        client = app.test_client()
+        page = client.get('/address?address=' + address)
+        self.assertEqual(200, page.status_code)
+        self.assertIn(b'1.5000 QSC', page.data)
+        self.assertIn(b'live in the separate QSC wallet app', page.data)
+        # Signing moved out: no create/import/transfer endpoints here.
+        self.assertEqual(404, client.post('/wallet/create').status_code)
+        self.assertEqual(404, client.post('/api/transfer/prepare').status_code)
+        redirect = client.get('/wallet?address=' + address)
+        self.assertEqual(302, redirect.status_code)
+        self.assertTrue(redirect.headers['Location'].startswith('/address?address='))
+
+    def test_address_page_has_no_wallet_link_without_configuration(self):
+        stub = self._stub()
+        stub.GetOptimizedAddressState.return_value = Mock(state=Mock(
+            balance=1, nonce=0, staked_balance=0, unbonding_balance=0,
+            unbonding_height=0, transaction_hash_count=0))
+        app = create_app(stub, refresh_seconds=0)
+        app.testing = True
+        page = app.test_client().get('/address?address=' + 'Q' + '11' * 64)
+        self.assertNotIn(b'wallet.example', page.data)
 
 
     def test_tps_uses_recent_block_transactions(self):
@@ -152,7 +161,7 @@ class TestDashboard(TestCase):
         self.assertEqual('/block/12', client.get('/search?q=12').headers['Location'])
         self.assertTrue(client.get('/search?q=' + '66' * 32).headers['Location'].startswith('/tx/'))
         address = 'Q' + '11' * 32
-        self.assertEqual('/wallet?address=' + address,
+        self.assertEqual('/address?address=' + address,
                          client.get('/search?q=' + address).headers['Location'])
         miss = client.get('/search?q=not-a-hash')
         self.assertEqual(200, miss.status_code)

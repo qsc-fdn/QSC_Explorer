@@ -9,9 +9,7 @@ import hmac
 import json
 import grpc
 import os
-import secrets
 import socket
-import tempfile
 import threading
 import time
 import urllib.request
@@ -24,7 +22,6 @@ import yaml
 from flask import Flask, Response, jsonify, redirect, request
 from waitress import serve
 
-from qsc.core.Wallet import Wallet
 from qsc.core import chainid
 from qsc.core.txs.Transaction import Transaction
 from qsc.core.txs.StakeTransaction import StakeTransaction
@@ -32,7 +29,6 @@ from qsc.core.txs.UnstakeTransaction import UnstakeTransaction
 from qsc.core.txs.WithdrawStakeTransaction import WithdrawStakeTransaction
 from qsc.crypto.address import address_from_pk as stateless_address_from_pk, \
     address_from_string, address_to_string
-from qsc.crypto.slhdsa import SCHEMES as SLHDSA_SCHEMES
 from qsc.core.state_commitment import account_primary_from_value
 from qsc.core.validator_registry import POS_REGISTRY_ADDRESS, registry_from_value
 from qsc.core import pos
@@ -312,311 +308,7 @@ textarea:focus{outline:0;border-color:var(--accent);box-shadow:0 0 0 3px rgba(76
 @media(max-width:640px){.wallet-pane form.lookup.form-grid{grid-template-columns:1fr}}
 """
 
-CREATE_SCHEMES = tuple(s for s in ('ml_dsa_44', 'ml_dsa_65', 'ml_dsa_87', 'slh_dsa_sha2_256s')
-                       if s in SLHDSA_SCHEMES)
 
-WALLET_IMPORT_JS = r"""(function(){
-  var input=document.getElementById('wallet-import');
-  var out=document.getElementById('wallet-import-result');
-  var ML=['ml_dsa_44','ml_dsa_65','ml_dsa_87'];
-  var SIGNABLE=ML.concat(['slh_dsa_sha2_256s']);
-  var SIGNABLE=['ml_dsa_44','ml_dsa_65','ml_dsa_87','slh_dsa_sha2_256s'];
-  var SIG_SCHEME={2:'slh_dsa_sha2_256s',3:'ml_dsa_44',4:'ml_dsa_65',5:'ml_dsa_87'};
-  var PK_SCHEME={64:'slh_dsa_sha2_256s',1312:'ml_dsa_44',1952:'ml_dsa_65',2592:'ml_dsa_87'};
-  function hexToBytes(h){
-    var s=String(h||'').replace(/^0x/i,''); var out=new Uint8Array(s.length/2);
-    for(var i=0;i<out.length;i++){out[i]=parseInt(s.substr(i*2,2),16);} return out;
-  }
-  function bytesToHex(b){
-    var s=''; for(var i=0;i<b.length;i++){s+=('0'+b[i].toString(16)).slice(-2);} return s;
-  }
-  function schemeOf(it){
-    var pk=String(it.pk||'').replace(/^0x/i,'');
-    if(pk.length%2===0 && PK_SCHEME[pk.length/2]){return PK_SCHEME[pk.length/2];}
-    if(it.signatureType!=null && SIG_SCHEME[it.signatureType]){return SIG_SCHEME[it.signatureType];}
-    return it.hashFunction||it.hash_function||'';
-  }
-  var HEXLEN={'ml_dsa_44':5120,'ml_dsa_65':8064,'ml_dsa_87':9792,'slh_dsa_sha2_256s':256};
-  function esc(v){
-    return String(v==null?'':v).replace(/[&<>"']/g,function(c){
-      return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
-    });
-  }
-  function render(items, encrypted){
-    out.innerHTML='';
-    window.qscImported=items;
-    window.qscWalletEncrypted=!!encrypted;
-    var rows='', addresses=[];
-    for(var i=0;i<items.length;i++){
-      var it=items[i]; var a=it.address||it.qaddress||'';
-      if(!a){continue;}
-      var scheme=schemeOf(it);
-      var type=(it.signatureType==null?'':it.signatureType);
-      if(it._locked===undefined){it._locked=!!encrypted;}
-      var ml=SIGNABLE.indexOf(scheme)>=0;
-      var canTransfer=!it._locked && SIGNABLE.indexOf(scheme)>=0 && it.pk && it.hexseed;
-      var action='';
-      if(canTransfer){
-        action='<button type="button" class="link-btn" data-transfer-index="'+i+'">Transfer</button>';
-      }else if(ml && it.pk && it.hexseed && it._locked){
-        action='<button type="button" class="link-btn" data-unlock-index="'+i+'">Unlock</button>';
-      }else if(!ml && it.pk){
-        action='<span class="muted">unsupported scheme</span>';
-      }else{
-        action='<span class="muted">view only</span>';
-      }
-      rows+='<tr><td class="hash">'+esc(a)+'</td><td>'+esc(scheme)+'</td>'+
-            '<td id="wallet-balance-'+addresses.length+'">Loading...</td>'+
-            '<td>'+esc(type)+'</td><td>'+action+'</td></tr>';
-      addresses.push(a);
-    }
-    var exportBox=items.length?('<p class="export-row"><button type="button" class="btn" '+
-      'id="wallet-export">Export wallet</button> <span id="wallet-export-result" class="muted">'+
-      'Saves wallet.json on this computer; nothing is sent to the server.</span></p>'):'';
-    out.innerHTML='<h2>Imported addresses</h2><table><tr><th>Address</th><th>Scheme</th>'+
-                  '<th>Balance</th><th>Type</th><th>Action</th></tr>'+rows+'</table>'+exportBox;
-    window.qscExportWallet=exportWallet;
-    if(addresses.length){
-      fetch('/api/wallet/addresses',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({addresses:addresses})}).then(function(r){return r.json();}).then(function(res){
-          (res.results||[]).forEach(function(item,i){
-            var el=document.getElementById('wallet-balance-'+i);
-            if(el){el.textContent=item.error?'error':(item.balance||'-');}
-          });
-        }).catch(function(){
-          for(var i=0;i<addresses.length;i++){
-            var el=document.getElementById('wallet-balance-'+i); if(el){el.textContent='-';}
-          }
-        });
-    }
-    var sel=document.getElementById('transfer-address');
-    if(sel){
-      sel.innerHTML='';
-      var added=0;
-      for(var j=0;j<items.length;j++){
-        var cit=items[j]; var ca=cit.address||cit.qaddress||'';
-        var cs=schemeOf(cit);
-        if(!ca || !cit.pk || !cit.hexseed){continue;}
-        var label=ca+' - '+cs;
-        if(cit._locked){label+=' (locked)';}
-        if(SIGNABLE.indexOf(cs)<0){label+=' (unsupported)';}
-        var opt=document.createElement('option'); opt.value=String(j);
-        opt.textContent=label; sel.appendChild(opt); added++;
-      }
-      if(!added){
-        var on=document.createElement('option'); on.value='';
-        on.textContent='(no imported address with key material)';
-        sel.appendChild(on);
-      }
-    }
-  }
-  function exportWallet(){
-    var items=window.qscImported||[];
-    var msg=document.getElementById('wallet-export-result');
-    if(!items.length){return;}
-    var locked=0;
-    for(var i=0;i<items.length;i++){ if(items[i]._locked){locked++;} }
-    if(locked && locked!==items.length){
-      if(msg){msg.textContent='Unlock every address before exporting.';}
-      return;
-    }
-    var addresses=[];
-    for(var j=0;j<items.length;j++){
-      var src=items[j], copy={};
-      for(var k in src){ if(k!=='_locked'){copy[k]=src[k];} }
-      if(!copy.address && copy.qaddress){copy.address=copy.qaddress;}
-      delete copy.qaddress;
-      addresses.push(copy);
-    }
-    var payload={addresses:addresses, encrypted:locked===items.length && items.length>0, version:1};
-    var blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'});
-    var stamp=new Date().toISOString().replace(/[-:]/g,'').replace(/\..*/,'').replace('T','-');
-    var a=document.createElement('a');
-    a.href=URL.createObjectURL(blob);
-    a.download='qsc-wallet-'+stamp+'.json';
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(function(){URL.revokeObjectURL(a.href); a.remove();},1000);
-    if(msg){msg.textContent='Exported '+addresses.length+' address'+
-      (addresses.length===1?'':'es')+
-      (payload.encrypted?' (encrypted; the passphrase is needed to re-import).':'.');}
-  }
-  window.qscRenderImported=render;
-  function switchToTransfer(idx){
-    var sel=document.getElementById('transfer-address');
-    if(sel){sel.value=String(idx);}
-    if(typeof window.qscShowWalletTab==='function'){
-      window.qscShowWalletTab('transfer');
-    }else{
-      var tab=document.querySelector('[data-wallet-tab="transfer"]');
-      if(tab){tab.click();}
-    }
-  }
-  out.addEventListener('click',function(ev){
-    var t=ev.target;
-    var exportBtn=t && t.closest ? t.closest('#wallet-export') : null;
-    if(exportBtn){
-      ev.preventDefault();
-      exportWallet();
-      return;
-    }
-    var transferBtn=t && t.closest ? t.closest('[data-transfer-index]') : null;
-    if(transferBtn){
-      ev.preventDefault();
-      switchToTransfer(transferBtn.getAttribute('data-transfer-index'));
-      return;
-    }
-    var unlockBtn=t && t.closest ? t.closest('[data-unlock-index]') : null;
-    if(!unlockBtn){return;}
-    ev.preventDefault();
-    var idx=parseInt(unlockBtn.getAttribute('data-unlock-index'),10);
-    var items=window.qscImported||[];
-    var it=items[idx];
-    if(!it){return;}
-    var passEl=document.getElementById('wallet-import-passphrase');
-    var pass=passEl?passEl.value:'';
-    if(!pass){
-      if(passEl){passEl.focus();}
-      window.alert('Enter the wallet passphrase above, then click Unlock.');
-      return;
-    }
-    try{
-      if(!window.QSCWalletCrypto || typeof window.QSCWalletCrypto.decrypt!=='function'){
-        throw new Error('unlock helper not loaded');
-      }
-      var scheme=schemeOf(it);
-      var hex=window.QSCWalletCrypto.decrypt(it.hexseed, pass);
-      if(hex.indexOf('0x')===0 || hex.indexOf('0X')===0){hex=hex.slice(2);}
-      var expected=HEXLEN[scheme];
-      if(expected && (!/^[0-9a-fA-F]+$/.test(hex) || hex.length!==expected)){
-        throw new Error('wrong passphrase or corrupted wallet');
-      }
-      it.hexseed=hex;
-      it._locked=false;
-      render(items,false);
-    }catch(e){
-      window.alert('Could not unlock: '+(e && e.message ? e.message : e));
-    }
-  });
-  input.addEventListener('change',async function(){
-    out.innerHTML='';
-    var f=input.files[0]; if(!f){return;}
-    try{
-      var data=JSON.parse(await f.text());
-      var items=[];
-      if(Array.isArray(data)){items=data;}
-      else if(Array.isArray(data.addresses)){items=data.addresses;}
-      else if(data && (data.address||data.qaddress)){items=[data];}
-      if(!items.length){out.textContent='No addresses found in this wallet file.';return;}
-      render(items, !!data.encrypted);
-    }catch(e){out.textContent='Could not parse this wallet file: '+e;}
-    finally{input.value='';}
-  });
-})();"""
-WALLET_TRANSFER_JS = r"""
-(function(){
-  var form=document.getElementById('transfer-form');
-  if(!form){return;}
-  var out=document.getElementById('transfer-result');
-  var SIGNABLE=['ml_dsa_44','ml_dsa_65','ml_dsa_87','slh_dsa_sha2_256s'];
-  var SIG_SCHEME={2:'slh_dsa_sha2_256s',3:'ml_dsa_44',4:'ml_dsa_65',5:'ml_dsa_87'};
-  var PK_SCHEME={64:'slh_dsa_sha2_256s',1312:'ml_dsa_44',1952:'ml_dsa_65',2592:'ml_dsa_87'};
-  function schemeOf(it){
-    var pk=String(it.pk||'').replace(/^0x/i,'');
-    if(pk.length%2===0 && PK_SCHEME[pk.length/2]){return PK_SCHEME[pk.length/2];}
-    if(it.signatureType!=null && SIG_SCHEME[it.signatureType]){return SIG_SCHEME[it.signatureType];}
-    return it.hashFunction||it.hash_function||'';
-  }
-  function hexToBytes(h){
-    var s=String(h||'').replace(/^0x/i,''); var out=new Uint8Array(s.length/2);
-    for(var i=0;i<out.length;i++){out[i]=parseInt(s.substr(i*2,2),16);} return out;
-  }
-  function bytesToHex(b){
-    var s=''; for(var i=0;i<b.length;i++){s+=('0'+b[i].toString(16)).slice(-2);} return s;
-  }
-  form.addEventListener('submit', async function(ev){
-    ev.preventDefault();
-    out.textContent='';
-    try{
-      var items=window.qscImported||[];
-      var sel=document.getElementById('transfer-address');
-      var it=items[parseInt(sel.value,10)];
-      if(!it){ throw new Error('Import a wallet first.'); }
-      var scheme=schemeOf(it);
-      if(SIGNABLE.indexOf(scheme)<0){
-        throw new Error('Unsupported signature scheme: '+scheme);
-      }
-      if(it._locked){
-        var passEl=document.getElementById('transfer-passphrase');
-        var pass=passEl?passEl.value:'';
-        if(!pass){ throw new Error('Enter the wallet passphrase to sign with this encrypted address.'); }
-        if(!window.QSCWalletCrypto || typeof window.QSCWalletCrypto.decrypt!=='function'){
-          throw new Error('Unlock helper not loaded; refresh the page.');
-        }
-        var hex=window.QSCWalletCrypto.decrypt(it.hexseed, pass);
-        if(hex.indexOf('0x')===0 || hex.indexOf('0X')===0){hex=hex.slice(2);}
-        var need={'ml_dsa_44':5120,'ml_dsa_65':8064,'ml_dsa_87':9792}[scheme];
-        if(need && (!/^[0-9a-fA-F]+$/.test(hex) || hex.length!==need)){
-          throw new Error('Wrong wallet passphrase or corrupted key.');
-        }
-        it.hexseed=hex; it._locked=false;
-        var setTo=sel.value;
-        if(typeof window.qscRenderImported==='function'){
-          window.qscRenderImported(items,false);
-          var sel2=document.getElementById('transfer-address');
-          if(sel2){sel2.value=setTo;}
-        }
-      }
-      var sk=it.hexseed||'', pk=it.pk||'', from=it.address||it.qaddress||'';
-      if(!sk||!pk||!from){ throw new Error('Wallet entry is missing key material.'); }
-      var to=(document.getElementById('transfer-to').value||'').trim();
-      var amountQ=parseFloat(document.getElementById('transfer-amount').value);
-      var feeQ=parseFloat(document.getElementById('transfer-fee').value||'0');
-      if(!(amountQ>0)){ throw new Error('Enter an amount greater than 0.'); }
-      if(!(feeQ>=0)){ throw new Error('Fee must be >= 0.'); }
-      var amount=Math.round(amountQ*1e9), fee=Math.round(feeQ*1e9);
-      var prep=await fetch('/api/transfer/prepare',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({pk:pk,from:from,to:to,amount:amount,fee:fee})});
-      var p=await prep.json();
-      if(!prep.ok || p.error){ throw new Error(p.error||('prepare failed ('+prep.status+')')); }
-      var sig;
-      if(scheme==='slh_dsa_sha2_256s'){
-        if(!window.sphincs || typeof window.sphincs.signDetached!=='function'){
-          throw new Error('SLH-DSA signer not loaded; refresh the page.');
-        }
-        var full=await window.sphincs.signDetached(hexToBytes(p.hash), hexToBytes(sk));
-        if(full.length===29794){full=full.subarray(2);}
-        sig=bytesToHex(full);
-      }else{
-        if(!window.QSCPQ){ throw new Error('Signer not loaded; refresh the page.'); }
-        sig=QSCPQ.sign(scheme, p.hash, sk);
-      }
-      var sub=await fetch('/api/transfer/submit',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({tx:p.tx,signature:sig})});
-      var r=await sub.json();
-      if(!sub.ok || r.error){ throw new Error(r.error||('submit failed ('+sub.status+')')); }
-      out.textContent='Submitted: '+r.code+(r.description?(' - '+r.description):'')+(r.txhash?(' | '+r.txhash):'');
-    }catch(e){ out.textContent='Transfer failed: '+(e && e.message ? e.message : e); }
-  });
-})();
-"""
-
-WALLET_TABS_JS = r"""(function(){
-  var tabs=document.querySelectorAll('[data-wallet-tab]');
-  var panes=document.querySelectorAll('[data-wallet-pane]');
-  function show(name){
-    tabs.forEach(function(t){t.classList.toggle('active',t.getAttribute('data-wallet-tab')===name);});
-    panes.forEach(function(p){p.classList.toggle('active',p.getAttribute('data-wallet-pane')===name);});
-    try{history.replaceState(null,'',location.pathname+location.search+'#'+name);}catch(e){}
-  }
-  window.qscShowWalletTab=show;
-  tabs.forEach(function(t){t.addEventListener('click',function(){show(t.getAttribute('data-wallet-tab'));});});
-  var initial=location.hash.replace('#','');
-  if(!document.querySelector('[data-wallet-pane="'+initial+'"]')){initial='lookup';}
-  if(location.search.indexOf('address=')>=0){initial='lookup';}
-  show(initial);
-})();
-"""
 
 STAKING_JS = r"""(function(){
   var form=document.getElementById('staking-form');
@@ -680,7 +372,7 @@ STAKING_JS = r"""(function(){
       var sk=String(data.secret_key||data.hexseed||'').replace(/^0x/i,'');
       if(!pk||!sk){throw new Error('not a validator key file (expected public_key and secret_key)');}
       var scheme=schemeOf(data.algorithm||data.hashFunction||'');
-      var res=await fetch('/api/wallet/address-from-pk',{method:'POST',
+      var res=await fetch('/api/address-from-pk',{method:'POST',
         headers:{'Content-Type':'application/json'},body:JSON.stringify({pk:pk})});
       var d=await res.json();
       if(!res.ok||d.error){throw new Error(d.error||('address derivation failed ('+res.status+')'));}
@@ -734,57 +426,13 @@ STAKING_JS = r"""(function(){
   });
 })();"""
 
-WALLET_PRIVATE_KEY_JS = r"""(function(){
-  var input=document.getElementById('wallet-private-key');
-  var btn=document.getElementById('wallet-private-key-import');
-  var msg=document.getElementById('wallet-private-key-result');
-  if(!input||!btn){return;}
-  var TYPES={ml_dsa_44:3,ml_dsa_65:4,ml_dsa_87:5,slh_dsa_sha2_256s:2};
-  btn.addEventListener('click',async function(){
-    msg.textContent='';
-    var raw=(input.value||'').trim().replace(/^0x/i,'').replace(/\s+/g,'');
-    if(!/^[0-9a-fA-F]+$/.test(raw)||raw.length%2){
-      msg.textContent='Invalid hex private key.';return;
-    }
-    var bytes=raw.length/2, scheme=null;
-    if(bytes===2560){scheme='ml_dsa_44';}
-    else if(bytes===4032){scheme='ml_dsa_65';}
-    else if(bytes===4896){scheme='ml_dsa_87';}
-    else if(bytes===128){scheme='slh_dsa_sha2_256s';}
-    if(!scheme){msg.textContent='Unrecognized private-key length ('+bytes+' bytes).';return;}
-    try{
-      var pk;
-      if(scheme==='slh_dsa_sha2_256s'){
-        pk=raw.slice(128);
-      }else{
-        if(!window.QSCPQ||typeof QSCPQ.publicKey!=='function'){
-          throw new Error('Signer not loaded; refresh the page.');
-        }
-        pk=QSCPQ.publicKey(scheme, raw);
-      }
-      var res=await fetch('/api/wallet/address-from-pk',{method:'POST',
-        headers:{'Content-Type':'application/json'},body:JSON.stringify({pk:pk})});
-      var data=await res.json();
-      if(!res.ok||data.error){throw new Error(data.error||('address derivation failed ('+res.status+')'));}
-      var item={address:data.address,pk:pk,hexseed:raw,hashFunction:scheme,
-                signatureType:TYPES[scheme],height:0,index:0};
-      if(typeof window.qscRenderImported!=='function'){
-        throw new Error('Importer not ready; refresh the page.');
-      }
-      window.qscRenderImported([item], false);
-      input.value='';
-      msg.textContent='Private key imported. Balance is below; use the Transfer tab for ML-DSA keys.';
-    }catch(e){msg.textContent='Import failed: '+(e&&e.message?e.message:e);}
-  });
-})();
-"""
 
 
 TABS = (('status', '/', 'Status'), ('blocks', '/blocks', 'Blocks'),
         ('transactions', '/transactions', 'Transactions'),
         ('unconfirmed', '/unconfirmed', 'Unconfirmed'),
         ('richlist', '/richlist', 'Rich list'), ('peers', '/peers', 'Peers'),
-        ('staking', '/staking', 'Staking'), ('wallet', '/wallet', 'Wallet'))
+        ('staking', '/staking', 'Staking'), ('address', '/address', 'Address'))
 
 
 def _escape(value):
@@ -839,7 +487,7 @@ TAB_ICONS = {
                 'stroke="currentColor" stroke-width="1.8" stroke-linecap="round" '
                 'stroke-linejoin="round"><path d="M12 3l7 4v6c0 4-3 6.5-7 8-4-1.5-7-4-7-8V7l7-4z"/>'
                 '<path d="M9 11.5l2.2 2.2L15.5 9"/></svg>'),
-    'wallet': ('<svg viewBox="0 0 24 24" width="18" height="18" fill="none" '
+    'address': ('<svg viewBox="0 0 24 24" width="18" height="18" fill="none" '
                'stroke="currentColor" stroke-width="1.8" stroke-linecap="round" '
                'stroke-linejoin="round"><rect x="3" y="6" width="18" height="13" rx="2.5"/>'
                '<path d="M3 10.5h18"/><circle cx="17" cy="14.5" r="1.2"/></svg>'),
@@ -1001,7 +649,7 @@ def _address_link(address):
     if text[:1].lower() != 'q':
         # A public key that has no address yet: show it, but nothing to link to.
         return '<span class="hash">%s</span>' % _escape(text)
-    return '<a class="hash" href="/wallet?address=%s">%s</a>' % (
+    return '<a class="hash" href="/address?address=%s">%s</a>' % (
         _escape(quote(text, safe='')), _escape(text))
 
 
@@ -1280,7 +928,7 @@ def resolve_search(stub, query):
     if text.isdigit() and len(text) <= 10:
         return '/block/%d' % int(text)
     if text[:1].lower() == 'q':
-        return '/wallet?address=' + quote(text, safe='')
+        return '/address?address=' + quote(text, safe='')
     hexed = text.lower()
     if hexed.startswith('0x'):
         hexed = hexed[2:]
@@ -1301,7 +949,7 @@ def resolve_search(stub, query):
         except Exception:
             pass
     if len(value) in (32, 64):
-        return '/wallet?address=' + quote(text, safe='')
+        return '/address?address=' + quote(text, safe='')
     return None
 
 
@@ -1749,7 +1397,7 @@ def rpc_call(fn, *args, **kwargs):
     raise last
 
 
-def create_app(stub, refresh_seconds=5, wallet_dir=None, allow_wallet_create=False,
+def create_app(stub, refresh_seconds=5, wallet_url=None,
                peer_aliases=None, peer_default_alias=None, consensus_mode='unknown',
                nodes=None, push_token=None, validators=None):
     app = Flask(__name__)
@@ -1815,9 +1463,7 @@ def create_app(stub, refresh_seconds=5, wallet_dir=None, allow_wallet_create=Fal
                 managed.append({'id': item.get('id') or '',
                                 'address': address_to_string(raw)})
         return managed
-    csrf_token = secrets.token_urlsafe(32)
-    wallet_dir = Path(wallet_dir or os.path.expanduser('~/.qsc-dashboard-wallets'))
-    wallet_path = wallet_dir / 'wallet.json'
+    wallet_url = (wallet_url or '').rstrip('/') or None
     richlist_cache = {'ts': 0.0, 'rows': []}
     richlist_lock = threading.Lock()
 
@@ -2148,14 +1794,17 @@ def create_app(stub, refresh_seconds=5, wallet_dir=None, allow_wallet_create=Fal
         except Exception as exc:
             return jsonify({'error': str(exc)}), 400
 
-    @app.route('/wallet')
-    def wallet():
+    @app.route('/address')
+    def address_page():
         address = request.args.get('address', '')
         lookup = ('<div class="section-head"><h2>Look up an address</h2>'
-                  '<p>Check balance, stake and transaction activity.</p></div>'
-                  '<form class="lookup form-grid" method="get">'
-                  '<div class="field full"><label for="wallet-address">Q address or hex</label>'
-                  '<input id="wallet-address" name="address" placeholder="Q..." value="%s"></div>'
+                  '<p>Check balance, stake and transaction activity. Keys and transfers '
+                  'live in the separate QSC wallet app.</p></div>'
+                  '<form class="lookup form-grid" method="get" action="/address">'
+                  '<div class="field full"><label for="address-input">'
+                  'Q address or hex</label>'
+                  '<input id="address-input" name="address" placeholder="Q..." '
+                  'value="%s"></div>'
                   '<button type="submit">Look up</button></form>' % _escape(address))
         if address:
             try:
@@ -2169,182 +1818,22 @@ def create_app(stub, refresh_seconds=5, wallet_dir=None, allow_wallet_create=Fal
                     ('Unbonding height', _escape(info['unbonding_height'])),
                     ('Transaction count', _escape(info['tx_count'])),
                 ])
+                if wallet_url:
+                    target = '%s?address=%s' % (wallet_url.rstrip('/'),
+                                                quote(info['address'], safe=''))
+                    lookup += ('<p class="muted"><a class="btn" href="%s">'
+                               'Open in wallet</a></p>' % _escape(target))
             except Exception as exc:
                 lookup += '<div class="banner">%s</div>' % _escape(exc)
+        return _layout('address', 0, lookup)
 
-        create = ('<div class="section-head"><h2>Create wallet</h2>'
-                  '<p>Generates a wallet and downloads it. It is not stored on the server.</p></div>')
-        if allow_wallet_create:
-            create += ('<form class="lookup form-grid" method="post" action="/wallet/create">'
-                       '<div class="field"><label for="create-scheme">Signature scheme</label>'
-                       '<select id="create-scheme" name="scheme">%s</select></div>'
-                       '<div class="field"><label for="create-passphrase">Passphrase (optional)</label>'
-                       '<input id="create-passphrase" type="password" name="passphrase" '
-                       'placeholder="Encrypt the wallet file"></div>'
-                       '<input type="hidden" name="csrf" value="%s">'
-                       '<button type="submit">Create &amp; download</button></form>'
-                       '<p class="muted">Back up the downloaded file and passphrase.</p>' % (
-                           ''.join('<option value="%s">%s</option>' % (scheme, scheme)
-                                   for scheme in CREATE_SCHEMES),
-                           csrf_token))
-        else:
-            create += ('<div class="banner">Wallet creation is disabled. Restart qsc-dashboard '
-                       'with <code>--allow-wallet-create</code> to enable it.</div>')
-
-        import_wallet = ('<div class="section-head"><h2>Import wallet</h2>'
-                         '<p>Parsed in your browser; keys are never uploaded or stored.</p></div>'
-                         '<label class="file-drop" for="wallet-import">'
-                         '<input type="file" id="wallet-import" accept=".json,application/json">'
-                         '<span>Choose a wallet.json file</span></label>'
-                         '<div class="field"><label for="wallet-import-passphrase">Wallet passphrase (encrypted files only)</label>'
-                         '<input id="wallet-import-passphrase" type="password" autocomplete="off" '
-                         'placeholder="Leave blank for unencrypted wallets"></div>'
-                         '<div class="or-divider"><span>or import a private key</span></div>'
-                         '<div class="field"><label for="wallet-private-key">Secret key (hex)</label>'
-                         '<textarea id="wallet-private-key" rows="3" spellcheck="false" '
-                         'autocomplete="off" placeholder="Paste the hex secret key (hexseed)"></textarea></div>'
-                         '<button class="btn" id="wallet-private-key-import" type="button">'
-                         'Import private key</button>'
-                         '<div id="wallet-private-key-result" class="muted"></div>'
-                         '<div id="wallet-import-result"></div>'
-                         '<script src="/assets/wallet_crypto.js"></script>'
-                         '<script src="/assets/sphincs.js"></script>'
-                         '<script>' + WALLET_IMPORT_JS + '</script>'
-                         '<script>' + WALLET_PRIVATE_KEY_JS + '</script>')
-
-        transfer = ('<div class="section-head"><h2>Transfer</h2>'
-                    '<p>Sign &amp; send from an imported ML-DSA or SLH-DSA wallet. Signing happens in your browser.</p></div>'
-                    '<form class="lookup form-grid" id="transfer-form">'
-                    '<div class="field"><label for="transfer-address">From address</label>'
-                    '<select id="transfer-address"></select></div>'
-                    '<div class="field"><label for="transfer-to">Recipient</label>'
-                    '<input id="transfer-to" placeholder="Q..."></div>'
-                    '<div class="field"><label for="transfer-amount">Amount (QSC)</label>'
-                    '<input id="transfer-amount" placeholder="0.00"></div>'
-                    '<div class="field"><label for="transfer-fee">Fee (QSC)</label>'
-                    '<input id="transfer-fee" placeholder="Optional"></div>'
-                    '<div class="field"><label for="transfer-passphrase">Wallet passphrase (encrypted)</label>'
-                    '<input id="transfer-passphrase" type="password" autocomplete="off" '
-                    'placeholder="Only for encrypted wallets"></div>'
-                    '<button type="submit">Sign &amp; send</button></form>'
-                    '<div id="transfer-result" class="muted"></div>'
-                    '<script src="/assets/qsc_pq.js"></script>'
-                    '<script>' + WALLET_TRANSFER_JS + '</script>')
-
-        tabs = ('<div class="wallet-tabs" role="tablist">'
-                '<button class="wallet-tab active" type="button" data-wallet-tab="lookup">Look up</button>'
-                '<button class="wallet-tab" type="button" data-wallet-tab="create">Create</button>'
-                '<button class="wallet-tab" type="button" data-wallet-tab="import">Import</button>'
-                '<button class="wallet-tab" type="button" data-wallet-tab="transfer">Transfer</button>'
-                '</div>')
-        body = (tabs +
-                '<div class="wallet-panes">'
-                '<section class="card wallet-pane active" data-wallet-pane="lookup">' + lookup + '</section>'
-                '<section class="card wallet-pane" data-wallet-pane="create">' + create + '</section>'
-                '<section class="card wallet-pane" data-wallet-pane="import">' + import_wallet + '</section>'
-                '<section class="card wallet-pane" data-wallet-pane="transfer">' + transfer + '</section>'
-                '</div>'
-                '<script>' + WALLET_TABS_JS + '</script>')
-        return _layout('wallet', 0, body)
-
-    @app.route('/wallet/create', methods=['POST'])
-    def wallet_create():
-        if not allow_wallet_create:
-            return _layout('wallet', 0,
-                           '<div class="banner">Wallet creation is disabled.</div>'), 403
-        if not hmac.compare_digest(request.form.get('csrf', ''), csrf_token):
-            return _layout('wallet', 0,
-                           '<div class="banner">Invalid CSRF token.</div>'), 403
-        scheme = request.form.get('scheme', 'ml_dsa_44')
-        if scheme not in CREATE_SCHEMES:
-            return _layout('wallet', 0,
-                           '<div class="banner">Unsupported signature scheme.</div>'), 400
-        passphrase = request.form.get('passphrase', '')
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                path = os.path.join(tmp, 'wallet.json')
-                wallet = Wallet(path)
-                wallet.add_new_address(0, scheme)
-                if passphrase:
-                    wallet.encrypt(passphrase)
-                wallet.save()
-                with open(path, 'rb') as wallet_file:
-                    payload = wallet_file.read()
-        except Exception as exc:
-            return _layout('wallet', 0,
-                           '<div class="banner">Wallet creation failed: %s</div>'
-                           % _escape(exc)), 500
-        filename = 'qsc-wallet-%s.json' % datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')
-        return Response(payload, mimetype='application/json',
-                        headers={'Content-Disposition': 'attachment; filename="%s"' % filename,
-                                 'Cache-Control': 'no-store'})
-
-    @app.route('/api/transfer/prepare', methods=['POST'])
-    def transfer_prepare():
-        try:
-            data = request.get_json(force=True) or {}
-            pk = bytes.fromhex(str(data.get('pk', '')))
-            if len(pk) not in (64, 1312, 1952, 2592):
-                raise ValueError('unsupported public key size')
-            to_addr = address_from_string(str(data.get('to', '')))
-            amount = int(data.get('amount', 0))
-            fee = int(data.get('fee', 0))
-            if amount <= 0:
-                raise ValueError('amount must be positive')
-            if fee < 0:
-                raise ValueError('fee must be >= 0')
-            from_addr = stateless_address_from_pk(pk)
-            given_from = data.get('from')
-            if given_from and address_from_string(str(given_from)) != from_addr:
-                raise ValueError('from address does not match the public key')
-            info = stub.GetNodeState(qsc_pb2.GetNodeStateReq(), timeout=RPC_TIMEOUT).info
-            base_fee = int(getattr(info, 'base_fee', 0) or 0)
-            req = qsc_pb2.TransferCoinsReq(master_addr=b'', addresses_to=[to_addr],
-                                           amounts=[amount], fee=fee,
-                                           message_data=b'', xmss_pk=pk)
-            resp = rpc_call(stub.TransferCoins, req)
-            tx = Transaction.from_pbdata(resp.extended_transaction_unsigned.tx)
-            if base_fee and int(tx.fee) < base_fee * int(tx.size):
-                req.fee = base_fee * int(tx.size)
-                resp = stub.TransferCoins(req, timeout=RPC_TIMEOUT)
-                tx = Transaction.from_pbdata(resp.extended_transaction_unsigned.tx)
-            state = rpc_call(stub.GetAddressState,
-                             qsc_pb2.GetAddressStateReq(address=from_addr)).state
-            tx._data.nonce = int(state.nonce) + 1
-            height = int(info.block_height) + 1
-            chain_id = chainid.signing_chain_id(height)
-            signable = tx.get_signable_hash(chain_id)
-            return jsonify({
-                'tx': base64.b64encode(tx.pbdata.SerializeToString()).decode('ascii'),
-                'hash': signable.hex(),
-                'from': address_to_string(from_addr),
-                'nonce': int(tx.nonce),
-                'fee': int(tx.fee),
-                'size': int(tx.size),
-                'base_fee': base_fee,
-            })
-        except Exception as exc:
-            return jsonify({'error': str(exc)}), 400
-
-    @app.route('/api/transfer/submit', methods=['POST'])
-    def transfer_submit():
-        try:
-            data = request.get_json(force=True) or {}
-            pb = qsc_pb2.Transaction()
-            pb.ParseFromString(base64.b64decode(str(data.get('tx', ''))))
-            tx = Transaction.from_pbdata(pb)
-            tx._data.signature = bytes.fromhex(str(data.get('signature', '')))
-            info = stub.GetNodeState(qsc_pb2.GetNodeStateReq(), timeout=RPC_TIMEOUT).info
-            height = int(info.block_height) + 1
-            chain_id = chainid.signing_chain_id(height)
-            tx._data.transaction_hash = tx.generate_txhash(chain_id)
-            resp = rpc_call(stub.PushTransaction,
-                            qsc_pb2.PushTransactionReq(transaction_signed=tx.pbdata))
-            code = qsc_pb2.PushTransactionResp.ResponseCode.Name(resp.error_code)
-            return jsonify({'code': code, 'description': resp.error_description,
-                            'txhash': bytes(resp.tx_hash).hex()})
-        except Exception as exc:
-            return jsonify({'error': str(exc)}), 400
+    @app.route('/wallet')
+    def wallet_redirect():
+        """Old wallet URLs keep working; the keys moved to the QSC wallet app."""
+        address = request.args.get('address', '')
+        if address:
+            return redirect('/address?' + urlencode({'address': address}))
+        return redirect('/address')
 
     @app.route('/favicon.ico')
     def favicon():
@@ -2371,36 +1860,8 @@ def create_app(stub, refresh_seconds=5, wallet_dir=None, allow_wallet_create=Fal
                         headers={'Cache-Control': 'public, max-age=86400'})
 
 
-    @app.route('/assets/wallet_crypto.js')
-    def wallet_crypto_js():
-        asset = Path(__file__).resolve().with_name('assets') / 'wallet_crypto.js'
-        if not asset.is_file():
-            return Response('/* missing wallet_crypto.js */', status=404,
-                            mimetype='application/javascript')
-        return Response(asset.read_bytes(), mimetype='application/javascript',
-                        headers={'Cache-Control': 'public, max-age=86400'})
-
-
-    @app.route('/api/wallet/addresses', methods=['POST'])
-    def wallet_addresses():
-        try:
-            data = request.get_json(force=True) or {}
-            addresses = data.get('addresses') or []
-            if not isinstance(addresses, list):
-                raise ValueError('addresses must be a list')
-            results = []
-            for value in addresses[:200]:
-                try:
-                    results.append(fetch_wallet(stub, str(value)))
-                except Exception as exc:
-                    results.append({'address': str(value), 'error': str(exc)})
-            return jsonify({'results': results})
-        except Exception as exc:
-            return jsonify({'error': str(exc)}), 400
-
-
-    @app.route('/api/wallet/address-from-pk', methods=['POST'])
-    def wallet_address_from_pk():
+    @app.route('/api/address-from-pk', methods=['POST'])
+    def address_from_public_key():
         try:
             data = request.get_json(force=True) or {}
             pk = bytes.fromhex(str(data.get('pk', '')))
@@ -2434,8 +1895,8 @@ def parse_arguments():
     parser.add_argument('--bind', default='127.0.0.1')
     parser.add_argument('--port', type=int, default=8080)
     parser.add_argument('--refresh', type=int, default=5)
-    parser.add_argument('--wallet-dir', default='~/.qsc-dashboard-wallets')
-    parser.add_argument('--allow-wallet-create', action='store_true', default=False)
+    parser.add_argument('--wallet-url', default=os.environ.get('QSC_WALLET_URL'),
+                        help='URL of the separate QSC wallet app, linked from an address page')
     parser.add_argument('--peer-alias', action='append', default=[],
                         help='ADDR=LABEL, e.g. 127.0.0.1:20101=local-b 192.168.68.104:20101')
     parser.add_argument('--peer-default-alias', default=None,
@@ -2487,8 +1948,7 @@ def main():
             address, label = item.split('=', 1)
             aliases[address] = label
     app = create_app(qsc_pb2_grpc.PublicAPIStub(channel), args.refresh,
-                     wallet_dir=args.wallet_dir,
-                     allow_wallet_create=args.allow_wallet_create,
+                     wallet_url=args.wallet_url,
                      peer_aliases=aliases,
                      peer_default_alias=args.peer_default_alias,
                      consensus_mode=consensus_mode,
