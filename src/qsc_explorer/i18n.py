@@ -71,7 +71,7 @@ MESSAGES = {'zh': {
     'connected': '已连接', 'known only': '仅已知', 'this node': '本节点',
     'local feed': '本地推送', 'unreachable': '不可达', 'not visible': '不可见',
     'pending': '待确认',
-    'Rank': '排名', 'Address': '地址', 'Balance': '余额',
+    'Rank': '排名', 'Address': '地址', 'Balance': '余额', 'Total': '合计',
     'Building the rich list. This page will refresh automatically in a few seconds.':
         '正在构建富豪榜，页面将在几秒后自动刷新。',
     # Staking page and its validator form.

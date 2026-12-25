@@ -31,6 +31,7 @@ from qsc.core.txs.WithdrawStakeTransaction import WithdrawStakeTransaction
 from qsc.crypto.address import address_from_pk as stateless_address_from_pk, \
     address_from_string, address_to_string
 from qsc.core.state_commitment import account_primary_from_value
+from qsc.core.MultiSigAddressState import MultiSigAddressState
 from qsc.core.validator_registry import (entry_is_active, registry_address_at,
                                          registry_from_value)
 from qsc.core import pos
@@ -1615,17 +1616,26 @@ def fetch_wallet(stub, address_text):
     }
 
 
-def fetch_richlist(stub, limit=100, max_accounts=5000, timeout=None):
+def fetch_richlist(stub, limit=100, max_accounts=None, timeout=None):
+    """Largest holders by spendable balance, stake and unbonding amount.
+
+    The scan must cover every committed account: holders are spread over the
+    whole key range, so stopping at a fixed number of accounts drops the
+    largest balances. A page of 100 accounts stays well below the gRPC message
+    limit even when accounts carry large transaction histories.
+    """
     after = b''
-    accounts = []
-    while len(accounts) < max_accounts:
+    holders = []
+    scanned = 0
+    while max_accounts is None or scanned < max_accounts:
         # One attempt, not the generic retry ladder: the build already repeats
         # every few minutes, and a page that just took minutes to scan must not
         # be attempted twice more.
         page = rpc_call(stub.GetStateSnapshot,
-            qsc_pb2.GetStateSnapshotReq(after=after, limit=1000),
+            qsc_pb2.GetStateSnapshotReq(after=after, limit=100),
             timeout=timeout or RICHLIST_TIMEOUT, retries=1)
         for item in page.accounts:
+            scanned += 1
             try:
                 address = bytes(item.address)
                 if not any(address):
@@ -1636,13 +1646,25 @@ def fetch_richlist(stub, limit=100, max_accounts=5000, timeout=None):
                 primary = account_primary_from_value(bytes(item.value), address)
                 if primary is None:
                     continue
-                state = qsc_pb2.OptimizedAddressState()
-                try:
-                    state.ParseFromString(primary)
-                except Exception:
+                if MultiSigAddressState.address_is_valid(address):
                     state = qsc_pb2.MultiSigAddressState()
                     state.ParseFromString(primary)
-                accounts.append((int(state.balance), address.hex()))
+                    balance = int(state.balance)
+                    staked = 0
+                    unbonding = 0
+                else:
+                    state = qsc_pb2.OptimizedAddressState()
+                    state.ParseFromString(primary)
+                    balance = int(state.balance)
+                    staked = int(state.staked_balance)
+                    unbonding = int(state.unbonding_balance)
+                total = balance + staked + unbonding
+                # The table shows 4 decimals, so 0.0001 QSC is the smallest
+                # amount a row can show. Smaller dust amounts would display as
+                # 0.0000 QSC and crowd out real holders.
+                if total >= 100000:
+                    holders.append((total, address.hex(), balance, staked,
+                                    unbonding))
             except Exception:
                 continue
         if page.done:
@@ -1650,8 +1672,10 @@ def fetch_richlist(stub, limit=100, max_accounts=5000, timeout=None):
         if not page.next_after:
             break
         after = bytes(page.next_after)
-    accounts.sort(reverse=True)
-    return [('q' + address, _qsc(balance)) for balance, address in accounts[:limit]]
+    holders.sort(key=lambda row: (-row[0], row[1]))
+    return [('q' + address, _qsc(balance), _qsc(staked), _qsc(unbonding),
+             _qsc(total))
+            for total, address, balance, staked, unbonding in holders[:limit]]
 
 
 RPC_TIMEOUT = int(os.environ.get('QSC_RPC_TIMEOUT', '60'))
@@ -1914,9 +1938,11 @@ def create_app(stub, refresh_seconds=5, wallet_url=None,
             rows = list(richlist_cache['rows'])
         if rows:
             body = '<h2>Rich list</h2>' + _table(
-                ('Rank', 'Address', 'Balance'), [
-                    (index + 1, _address_link(address), _escape(balance))
-                    for index, (address, balance) in enumerate(rows)])
+                ('Rank', 'Address', 'Balance', 'Staked', 'Unbonding', 'Total'), [
+                    (index + 1, _address_link(address), _escape(balance),
+                     _escape(staked), _escape(unbonding), _escape(total))
+                    for index, (address, balance, staked, unbonding, total)
+                    in enumerate(rows)])
             refresh = 0
         else:
             body = ('<div class="panel empty">Building the rich list. '

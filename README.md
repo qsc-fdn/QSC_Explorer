@@ -18,7 +18,7 @@ dashboard. It lives at <https://github.com/qsc-fdn/QSC_Explorer>.
 | `/transactions` | Recent confirmed transactions |
 | `/tx/<hash>` | One transaction: status, block, addresses, amount, fee, size |
 | `/unconfirmed` | Transactions still waiting in the mempool |
-| `/richlist` | Largest balance holders, built in the background |
+| `/richlist` | Largest holders by balance, stake and unbonding, built in the background |
 | `/peers` | Live peers, plus the node inventory and the local push feed |
 | `/staking` | Finality health, local validator state, stake/unstake/withdraw |
 | `/address` | Read-only address lookup: balance, nonce, stake, transaction count |
