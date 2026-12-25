@@ -61,12 +61,19 @@ pip install -e ../QSC_node -e '.[test]'
 ## Run locally
 
 ```sh
-qsc-explorer --rpc-host 127.0.0.1 --rpc-port 19109 \
-  --nodes deploy/nodes.local.yml --port 8080
+qsc-explorer --rpc-host 127.0.0.1 --rpc-port 19009 \
+  --nodes deploy/nodes.local.yml --config ~/.qsc-mainnet-validators/node-a/config.yml \
+  --bind 127.0.0.1 --port 8080
 # or
-python -m qsc_explorer --rpc-host 127.0.0.1 --rpc-port 19109 \
-  --nodes deploy/nodes.local.yml --port 8080
+python -m qsc_explorer --rpc-host 127.0.0.1 --rpc-port 19009 \
+  --nodes deploy/nodes.local.yml --config ~/.qsc-mainnet-validators/node-a/config.yml \
+  --bind 127.0.0.1 --port 8080
 ```
+
+`19009` is the local validator's API. `deploy/nodes.local.yml` lists the three
+validators and marks `validator-a` as the node this instance queries; the cloud
+entries have no `api` on purpose (their gRPC is loopback-only inside the node
+container), so their height comes from the local node's peer stats.
 
 `--nodes` takes the inventory to label the Peers page; `--config` takes the
 node's `config.yml` to show the consensus mode; `--wallet-url` points the address

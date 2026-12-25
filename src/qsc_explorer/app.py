@@ -13,6 +13,7 @@ import socket
 import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote, urlencode
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,10 +31,37 @@ from qsc.core.txs.WithdrawStakeTransaction import WithdrawStakeTransaction
 from qsc.crypto.address import address_from_pk as stateless_address_from_pk, \
     address_from_string, address_to_string
 from qsc.core.state_commitment import account_primary_from_value
-from qsc.core.validator_registry import POS_REGISTRY_ADDRESS, registry_from_value
+from qsc.core.validator_registry import (entry_is_active, registry_address_at,
+                                         registry_from_value)
 from qsc.core import pos
 from qsc_explorer import i18n
 from qsc.generated import qsc_pb2, qsc_pb2_grpc
+
+LOGO_SVG = (
+    '<svg viewBox="0 0 64 64" fill="none" aria-hidden="true">'
+    '<defs>'
+    '<linearGradient id="qsc-logo-shield" x1="12" y1="6" x2="52" y2="58" '
+    'gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#F7D98B"/>'
+    '<stop offset=".45" stop-color="#E3B24A"/><stop offset="1" stop-color="#A9771F"/>'
+    '</linearGradient>'
+    '<linearGradient id="qsc-logo-shield-inner" x1="20" y1="12" x2="44" y2="52" '
+    'gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#FFF1C6"/>'
+    '<stop offset="1" stop-color="#D6A73C"/></linearGradient>'
+    '<linearGradient id="qsc-logo-atom" x1="18" y1="20" x2="46" y2="44" '
+    'gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#5BE8C6"/>'
+    '<stop offset="1" stop-color="#1E9E82"/></linearGradient></defs>'
+    '<path d="M32 2.5 59 11v18.4C59 45.6 47.1 56.9 32 61.5 16.9 56.9 5 45.6 5 29.4V11L32 '
+    '2.5Z" fill="url(#qsc-logo-shield)" stroke="#7A5514" stroke-width="1.2" '
+    'stroke-linejoin="round"/>'
+    '<path d="M32 6.4 55 14v15.3c0 13.9-10.2 23.9-23 28.1C19.2 53.2 9 43.2 9 29.3V14l23-7.6Z" '
+    'fill="url(#qsc-logo-shield-inner)" opacity=".85"/>'
+    '<g stroke="url(#qsc-logo-atom)" stroke-width="2.1">'
+    '<ellipse cx="32" cy="32" rx="14.5" ry="5.7"/>'
+    '<ellipse cx="32" cy="32" rx="14.5" ry="5.7" transform="rotate(60 32 32)"/>'
+    '<ellipse cx="32" cy="32" rx="14.5" ry="5.7" transform="rotate(120 32 32)"/></g>'
+    '<circle cx="32" cy="32" r="3.4" fill="#1E9E82"/>'
+    '<circle cx="32" cy="32" r="1.5" fill="#DFFBF2"/></svg>'
+)
 
 STYLE = """:root{
   --bg:#0a0f1c;--bg-soft:#0d1524;--sidebar:#0b1220;--panel:#101a2c;--panel-2:#0d1626;
@@ -71,12 +99,8 @@ h1,h2,h3{margin:0;line-height:1.25;letter-spacing:-.2px}
 }
 .brand{display:flex;align-items:center;gap:11px;padding:4px 6px;color:var(--text)}
 .brand:hover{color:var(--text)}
-.logo{
-  width:40px;height:40px;border-radius:12px;display:grid;place-items:center;
-  font-weight:800;font-size:19px;color:#fff;
-  background:linear-gradient(135deg,#2563eb,#7c3aed);
-  box-shadow:0 8px 24px rgba(37,99,235,.35);
-}
+.logo{width:40px;height:40px;flex:none;display:grid;place-items:center}
+.logo svg{width:100%;height:100%;filter:drop-shadow(0 6px 14px rgba(232,189,99,.25))}
 .brand-text{display:flex;flex-direction:column;line-height:1.1}
 .brand-text strong{font-size:15px;letter-spacing:.4px}
 .brand-text small{color:var(--muted);font-size:10.5px;letter-spacing:.14em;text-transform:uppercase;margin-top:3px}
@@ -137,6 +161,7 @@ html[data-theme="light"] .icon-moon{display:block}
 .content{width:100%;max-width:1440px;margin:0 auto;padding:26px 28px 36px;flex:1}
 .content>h2:first-child{display:none}
 .content h2{font-size:16px;margin:24px 0 6px}
+.content h3{font-size:12px;margin:18px 0 6px;color:var(--muted);text-transform:uppercase;letter-spacing:.08em}
 .footer{
   display:flex;justify-content:space-between;gap:18px;padding:15px 28px;border-top:1px solid var(--border);
   color:var(--muted);font-size:11px;
@@ -493,11 +518,42 @@ TAB_ICONS = {
                '<path d="M3 10.5h18"/><circle cx="17" cy="14.5" r="1.2"/></svg>'),
 }
 
+# Auto-refresh used to be a <meta http-equiv="refresh">, which reloads the whole
+# document every few seconds: the page flashes, scroll position and table hover
+# are lost, and the charts are rebuilt from scratch. Live pages now carry
+# data-refresh="N" and this script re-fetches the same URL and swaps only the
+# content region, leaving the shell (logo, nav, theme, scroll) untouched. A
+# hidden tab does not poll, and one refresh runs at a time.
+AUTO_REFRESH_JS = (
+    '<script>(function(){'
+    'var seconds=parseInt(document.body.getAttribute("data-refresh")||"0",10);'
+    'var main=document.querySelector("main.content");'
+    'if(!seconds||!main){return;}'
+    'var busy=false;'
+    'function refresh(){'
+    'if(busy||document.hidden){return;}'
+    'busy=true;'
+    'fetch(location.pathname+location.search,{cache:"no-store"})'
+    '.then(function(response){return response.ok?response.text():"";})'
+    '.then(function(markup){'
+    'if(!markup){return;}'
+    'var next=new DOMParser().parseFromString(markup,"text/html")'
+    '.querySelector("main.content");'
+    'if(next&&next.innerHTML!==main.innerHTML){main.innerHTML=next.innerHTML;}'
+    '})'
+    '.catch(function(){})'
+    '.then(function(){busy=false;});'
+    '}'
+    'setInterval(refresh,seconds*1000);'
+    'document.addEventListener("visibilitychange",function(){'
+    'if(!document.hidden){refresh();}});'
+    '})();</script>'
+)
+
 
 def _layout(active, refresh, body):
     lang = _request_language()
-    refresh_meta = ('<meta http-equiv="refresh" content="%d">' % refresh
-                    if refresh > 0 else '')
+    refresh_attr = (' data-refresh="%d"' % refresh) if refresh > 0 else ''
     nav = ''.join(
         '<a class="nav-link%s" href="%s">%s<span>%s</span></a>' % (
             ' active' if key == active else '', href,
@@ -510,17 +566,18 @@ def _layout(active, refresh, body):
     parts = [
         '<!doctype html><html lang="%s" data-theme="dark"><head><meta charset="utf-8">'
         % i18n.LANGUAGE_HTML[lang],
-        refresh_meta,
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
         '<title>', _escape(title), ' · QSC Explorer</title>',
         '<style>', STYLE, '</style>',
         '<script>(function(){try{var t=localStorage.getItem("qsc-theme");'
         'if(t){document.documentElement.dataset.theme=t;}}catch(e){}})();</script>',
-        '</head><body><div class="app">',
-        '<aside class="sidebar"><a class="brand" href="/"><span class="logo">Q</span>',
+        '</head><body%s><div class="app">' % refresh_attr,
+        '<aside class="sidebar"><a class="brand" href="/">',
+        '<span class="logo">', LOGO_SVG, '</span>',
         '<span class="brand-text"><strong>QSC</strong><small>Explorer</small></span></a>',
         '<nav class="nav">', nav, '</nav>',
-        '<div class="sidebar-foot"><span class="pill"><span class="dot"></span>PoS network</span>',
+        '<div class="sidebar-foot"><span class="pill"><span class="dot"></span>'
+        'Bonded Draw Proof-of-Stake (BDPoS)</span>',
         '<small>Read-only · Quantum Safe Coin</small></div></aside>',
         '<div class="main"><header class="topbar"><div class="page-title">',
         '<span class="eyebrow">Network</span><h1>', _escape(title), '</h1></div>',
@@ -551,6 +608,7 @@ def _layout(active, refresh, body):
         'root.getAttribute("data-theme")==="light"?"dark":"light";'
         'root.setAttribute("data-theme",next);'
         'try{localStorage.setItem("qsc-theme",next);}catch(e){}});})();</script>',
+        AUTO_REFRESH_JS,
         '</body></html>',
     ]
     return ''.join(parts)
@@ -633,13 +691,31 @@ def _address_text(raw):
         return data.hex()
 
 
+def _short_text(text, head=10, tail=6):
+    """Shorten a long hash or address for display, keeping both ends."""
+    text = str(text or '')
+    if len(text) <= head + tail + 4:
+        return text
+    return '%s…%s' % (text[:head], text[-tail:])
+
+
+def _hash_span(text):
+    """A hash or address in short form; the full value shows on hover."""
+    text = str(text or '')
+    if not text or text == '-':
+        return '-'
+    return '<span class="hash" title="%s">%s</span>' % (
+        _escape(text), _escape(_short_text(text)))
+
+
 def _block_link(number, text=None):
     return '<a href="/block/%d">%s</a>' % (int(number), _escape(text if text is not None else number))
 
 
 def _tx_link(tx_hash, text=None):
-    return '<a class="hash" href="/tx/%s">%s</a>' % (_escape(tx_hash),
-                                                      _escape(text if text is not None else tx_hash))
+    shown = text if text is not None else _short_text(tx_hash)
+    return '<a class="hash" href="/tx/%s" title="%s">%s</a>' % (
+        _escape(tx_hash), _escape(tx_hash), _escape(shown))
 
 
 def _address_link(address):
@@ -648,9 +724,9 @@ def _address_link(address):
         return '-'
     if text[:1].lower() != 'q':
         # A public key that has no address yet: show it, but nothing to link to.
-        return '<span class="hash">%s</span>' % _escape(text)
-    return '<a class="hash" href="/address?address=%s">%s</a>' % (
-        _escape(quote(text, safe='')), _escape(text))
+        return _hash_span(text)
+    return '<a class="hash" href="/address?address=%s" title="%s">%s</a>' % (
+        _escape(quote(text, safe='')), _escape(text), _escape(_short_text(text)))
 
 
 
@@ -690,7 +766,7 @@ def fetch_stats(stub, consensus_mode='unknown'):
     chain = rpc_call(stub.GetChainStats, qsc_pb2.GetChainStatsReq())
     cert = rpc_call(stub.GetFinalityCertificate, qsc_pb2.GetFinalityCertificateReq())
     tps, tps_points, tps_last = fetch_tps(stub)
-    is_pos = str(consensus_mode).startswith('PoS')
+    is_pos = str(consensus_mode).startswith('BDPoS')
     state = qsc_pb2.NodeInfo.State.Name(info.state)
     series = list(stats.block_timeseries)[-120:]
     last = series[-1] if series else None
@@ -705,8 +781,8 @@ def fetch_stats(stub, consensus_mode='unknown'):
         'connections': info.num_connections, 'known_peers': info.num_known_peers,
         'uptime': '%ds' % info.uptime, 'block_reward': _qsc(stats.block_last_reward),
         'base_fee': info.base_fee, 'tx_pool': 'n/a', 'state_size': '%d MB' % int(round(float(chain.state_size_mb))),
-        'difficulty': 'n/a (PoS)' if is_pos else (last.difficulty if last is not None else '-'),
-        'hash_rate': 'n/a (PoS)' if is_pos else (_hash_rate(last.hash_power) if last is not None else '-'),
+        'difficulty': 'n/a (BDPoS)' if is_pos else (last.difficulty if last is not None else '-'),
+        'hash_rate': 'n/a (BDPoS)' if is_pos else (_hash_rate(last.hash_power) if last is not None else '-'),
         'last_block_hash': _hex(info.block_last_hash) if info.block_last_hash else '-',
         'height_points': _sparkline([p.number for p in series]),
         'difficulty_points': '' if is_pos else _sparkline([p.difficulty for p in series]),
@@ -720,6 +796,88 @@ def fetch_stats(stub, consensus_mode='unknown'):
     }
 
 
+# One dashboard refresh costs six RPCs, each retried up to RPC_RETRIES times with
+# RPC_TIMEOUT per attempt. When the node's API is busy (a state-snapshot request
+# can hold it for minutes on the small cloud host) that chain ran for far longer
+# than a browser waits, and every concurrent viewer queued another chain behind
+# it, so the explorer looked down while it was only waiting. Keep the last good
+# result and let exactly one request refresh it: the page answers immediately,
+# callers get slightly older numbers instead of a timeout, and a refresh that
+# outlives its usefulness cannot pile up.
+STATS_TTL = float(os.environ.get('QSC_EXPLORER_STATS_TTL', '10'))
+_stats_cache = {'value': None, 'ts': 0.0}
+_stats_refresh = threading.Lock()
+
+
+# The node's own API stops answering for tens of seconds at a time on the small
+# cloud host, and every read used to wait it out (pages took 15-33 s). Pages now
+# render from their last good result while one background refresh replaces it, so
+# a node hiccup costs freshness instead of seconds.
+PAGE_TTL = float(os.environ.get('QSC_EXPLORER_PAGE_TTL', '10'))
+_page_cache = {}
+_page_locks = {}
+_page_lock = threading.Lock()
+
+
+def cached_page(key, producer, ttl=None):
+    """Last good result for key, refreshed at most once per (ttl) seconds."""
+    ttl = PAGE_TTL if ttl is None else ttl
+    with _page_lock:
+        entry = _page_cache.get(key)
+        lock = _page_locks.setdefault(key, threading.Lock())
+    if entry is None:
+        value = producer()
+        with _page_lock:
+            _page_cache[key] = (time.time(), value)
+        return value
+    if time.time() - entry[0] >= ttl and lock.acquire(blocking=False):
+        def refresh():
+            try:
+                value = producer()
+            except Exception:
+                pass
+            else:
+                with _page_lock:
+                    _page_cache[key] = (time.time(), value)
+            finally:
+                lock.release()
+        threading.Thread(target=refresh, daemon=True).start()
+    return entry[1]
+
+
+def _refresh_stats(stub, consensus_mode):
+    """Fetch once and publish, holding the lock so refreshes cannot overlap."""
+    with _stats_refresh:
+        value = fetch_stats(stub, consensus_mode)
+        _stats_cache['value'] = value
+        _stats_cache['ts'] = time.time()
+        return value
+
+
+def _safe_refresh(stub, consensus_mode):
+    try:
+        _refresh_stats(stub, consensus_mode)
+    except Exception:
+        pass
+
+
+def fetch_stats_cached(stub, consensus_mode):
+    """Return cached stats and refresh in the background; never block on the node."""
+    cached = _stats_cache['value']
+    if cached is not None and time.time() - _stats_cache['ts'] < STATS_TTL:
+        return cached
+    # Start a refresh unless one is already running (the worker takes the lock
+    # itself, so this only decides whether a new thread is worth starting).
+    if _stats_refresh.acquire(blocking=False):
+        _stats_refresh.release()
+        threading.Thread(target=_safe_refresh, args=(stub, consensus_mode), daemon=True).start()
+    if cached is not None:
+        return cached
+    # Nothing has been collected yet: let the page render its "waiting for the
+    # node" state instead of holding the request open for minutes.
+    raise RuntimeError('stats are still loading')
+
+
 def _tx_body(info):
     targets = info['targets'] or ['-']
     if info['pending']:
@@ -728,7 +886,7 @@ def _tx_body(info):
         status = '<span class="state">confirmed</span>'
     block = (_block_link(info['block_number'], '#%d' % info['block_number'])
              if info['block_number'] else '-')
-    rows = (('Hash', '<span class="hash">%s</span>' % _escape(info['hash'])),
+    rows = (('Hash', _hash_span(info['hash'])),
             ('Status', status),
             ('Block', block),
             ('Confirmations', _escape(info['confirmations'])),
@@ -752,7 +910,7 @@ def _block_body(info):
              if number > 0 else '')
     nav = ('<p class="sub">%s %s <a class="link-btn" href="/blocks">'
            'All blocks</a></p>' % (older, _block_link(number + 1, '#%d' % (number + 1))))
-    rows = (('Hash', '<span class="hash">%s</span>' % _escape(info['hash'])),
+    rows = (('Hash', _hash_span(info['hash'])),
             ('Parent block', _block_link(number - 1) if number > 0 else '-'),
             ('Timestamp', _escape(info['timestamp'])),
             ('Transactions', _escape(len(info['transactions']))),
@@ -760,8 +918,8 @@ def _block_body(info):
             ('Fees rewarded', _escape(info['fee_reward'])),
             ('Base fee', _escape(info['base_fee'])),
             ('Proposer', _address_link(info['proposer'])),
-            ('Merkle root', '<span class="hash">%s</span>' % _escape(info['merkle_root'])),
-            ('State root', '<span class="hash">%s</span>' % _escape(info['state_root'])))
+            ('Merkle root', _hash_span(info['merkle_root'])),
+            ('State root', _hash_span(info['state_root'])))
     tx_rows = [(_tx_link(item['hash']), _escape(item['type']), _address_link(item['from']),
                 _escape(item['amount']),
                 '<br>'.join(_address_link(target) for target in item['targets']) or '-',
@@ -811,7 +969,9 @@ def _status_body(data):
                         '<div class="value">%s</div><div class="hint">%s</div></div>' %
                         tuple(_escape(item) for item in card) for card in cards)
     card_html += ('<div class="metric"><div class="label">Last block</div>'
-                  '<div class="value hash">%s</div></div>' % _escape(data['last_block_hash']))
+                  '<div class="value hash" title="%s">%s</div></div>'
+                  % (_escape(data['last_block_hash']),
+                     _escape(_short_text(data['last_block_hash']))))
     return banner + (
         '<section class="hero"><div class="hero-card"><div><div class="eyebrow">Network</div>'
         '<h2>%s</h2><p class="sub">%s · updated %s</p></div><div class="state %s">%s</div></div>'
@@ -825,12 +985,13 @@ def _status_body(data):
         '<table><tr><th>Metric</th><th>Value</th></tr>'
         '<tr><td>Block time mean</td><td>%ss</td></tr>'
         '<tr><td>Block time deviation</td><td>%ss</td></tr>'
-        '<tr><td>Last block hash</td><td class="hash">%s</td></tr></table>' % (
+        '<tr><td>Last block hash</td><td class="hash" title="%s">%s</td></tr></table>' % (
             _escape(data['network_id']), _escape(data['version']), _escape(data['updated']),
             '' if data['synced'] else 'bad', _escape(data['state']), data['height'],
             data['finalized_height'], data['finality_lag'], data['connections'],
             data['known_peers'], _escape(data['uptime']), card_html, charts,
-            data['block_time_mean'], data['block_time_sd'], _escape(data['last_block_hash'])))
+            data['block_time_mean'], data['block_time_sd'],
+            _escape(data['last_block_hash']), _escape(_short_text(data['last_block_hash']))))
 
 
 def fetch_blocks(stub, quantity=30):
@@ -840,7 +1001,7 @@ def fetch_blocks(stub, quantity=30):
     for block in response.blockheaders:
         header = block.header
         tx_count = sum(block.transaction_count.count.values())
-        rows.append((_block_link(header.block_number), _escape(_hex(header.hash_header)),
+        rows.append((_block_link(header.block_number), _hash_span(_hex(header.hash_header)),
                      _escape(_utc(header.timestamp_seconds)), _escape(tx_count)))
     return rows
 
@@ -1022,7 +1183,7 @@ def start_publisher(url, token, interval, nodes):
     return thread
 
 
-def fetch_peers(stub, aliases=None, default_alias=None, nodes=None):
+def fetch_peers(stub, aliases=None, default_alias=None, nodes=None, roles=None):
     """Live peers, keyed by the connections that actually exist.
 
     A node remembers the address a peer *advertised*, which for a node behind
@@ -1032,13 +1193,20 @@ def fetch_peers(stub, aliases=None, default_alias=None, nodes=None):
     (authoritative) are matched by inventory IP and every stat gets a row. A
     node also lists its own advertised endpoint among its known peers, which is
     not a connection, so that one is skipped.
+
+    The node sends no role for a connection, so a row takes its role from the
+    on-chain registry through the inventory name (``roles``): a bonded key is a
+    validator, a key that joined as an attester and holds no bond is an
+    attester, and a peer with no known name is unidentified.
     """
     aliases = aliases or {}
+    roles = roles or {}
+    nodes = nodes or []
     self_endpoints = {(node.get('endpoint') or node.get('p2p') or '')
-                      for node in (nodes or []) if node.get('self')}
+                      for node in nodes if node.get('self')}
     node_ips = {}
     ip_owners, ip_dialer = {}, {}
-    for node in nodes or []:
+    for node in nodes:
         endpoint = node.get('endpoint') or node.get('p2p')
         if not endpoint:
             continue
@@ -1050,16 +1218,22 @@ def fetch_peers(stub, aliases=None, default_alias=None, nodes=None):
                 ip_dialer[ip] = node.get('name')
     known = stub.GetKnownPeers(qsc_pb2.GetKnownPeersReq(), timeout=RPC_TIMEOUT)
     stats = list(stub.GetPeersStat(qsc_pb2.GetPeersStatReq(), timeout=RPC_TIMEOUT).peers_stat)
-    rows, used = [], set()
+    rows, used, named = [], set(), set()
 
-    def emit(label, ip_text, stat):
+    def emit(label, ip_text, stat, name=None):
+        if name:
+            named.add(name)
+        role = roles.get(name or '', 'node')
         if stat is None:
-            rows.append((_escape(label), _escape(ip_text), 'known only', '-', '-', '-'))
+            rows.append({'label': _escape(label), 'ip': _escape(ip_text),
+                         'status': 'known only', 'height': '-', 'hash': '-',
+                         'version': '-', 'role': role})
             return
         state = stat.node_chain_state
-        rows.append((_escape(label), _escape(ip_text), 'connected',
-                     _escape(state.block_number), _escape(_hex(state.header_hash)),
-                     _escape(state.version)))
+        rows.append({'label': _escape(label), 'ip': _escape(ip_text),
+                     'status': 'connected', 'height': _escape(state.block_number),
+                     'hash': _hash_span(_hex(state.header_hash)),
+                     'version': _escape(state.version), 'role': role})
 
     def claim(ip_text, name=None):
         """Pick the live stat for an address, only when it is unambiguous."""
@@ -1103,21 +1277,58 @@ def fetch_peers(stub, aliases=None, default_alias=None, nodes=None):
             stat = claim(ip_text, name)
         if stat is None and ':' in address:
             stat = take_by_host(address.rsplit(':', 1)[0])
-        emit(_peer_label(address, aliases, default_alias), ip_text, stat)
+        emit(_peer_label(address, aliases, default_alias), ip_text, stat, name)
 
-    for item in stats:
-        if _stat_key(item) in used:
-            continue
+    # A peer that dials out arrives with its current source address, so a stale
+    # inventory address no longer matches it. Name such a peer by elimination,
+    # and only when one candidate and one connection are left: guessing on a
+    # busy node would put the wrong name on the wrong peer.
+    left = [item for item in stats if _stat_key(item) not in used]
+    # First name the connections an inventory entry already explains: the
+    # observed IP of a NAT dialer, or the only node that owns the peer IP.
+    pending = []
+    for item in left:
         ip_text = _stat_ip(item)
         owners = ip_owners.get(ip_text) or []
-        if ip_dialer.get(ip_text):
-            label = '%s (NAT)' % ip_dialer[ip_text]
-        elif len(owners) == 1:
-            label = owners[0]
+        name = ip_dialer.get(ip_text)
+        if not name and len(owners) == 1:
+            name = owners[0]
+        if name:
+            label = ('%s (NAT)' % name if ip_dialer.get(ip_text) == name
+                     else name)
+            used.add(_stat_key(item))
+            emit(label, ip_text, item, name)
+        else:
+            pending.append(item)
+
+    # The rest can be named only by elimination: one candidate and one
+    # connection left. Guessing on a busy node would put the wrong name on the
+    # wrong peer.
+    free = [node for node in nodes
+            if node.get('name') and node.get('name') not in named]
+    loop_candidates = [
+        node for node in free if not node.get('self') and _is_loopback_host(
+            _peer_ip(node.get('endpoint') or node.get('p2p') or ''))]
+    dial_candidates = [node for node in free
+                       if not node.get('self') and node.get('dials_cloud')]
+    pending_loop = [item for item in pending if _is_loopback_host(_stat_ip(item))]
+    pending_open = [item for item in pending if not _is_loopback_host(_stat_ip(item))]
+    for item in pending:
+        ip_text = _stat_ip(item)
+        loop = _is_loopback_host(ip_text)
+        candidates = loop_candidates if loop else dial_candidates
+        count = len(pending_loop) if loop else len(pending_open)
+        name = None
+        if len(candidates) == 1 and count == 1:
+            name = candidates[0]['name']
+        if name and not loop:
+            label = '%s (NAT)' % name
+        elif name:
+            label = name
         else:
             label = '%s:%s' % (ip_text, item.port)
         used.add(_stat_key(item))
-        emit(label, ip_text, item)
+        emit(label, ip_text, item, name)
 
     return rows
 
@@ -1142,9 +1353,31 @@ def _stat_key(stat):
 PUSH_STALE_SECONDS = 180
 
 
-def fetch_nodes(stub, nodes, aliases=None, pushed=None):
+def _probe_node_api(api, timeout):
+    """One bounded state read from a remote node's public API, or None."""
+    channel = None
+    try:
+        channel = grpc.insecure_channel(api)
+        return qsc_pb2_grpc.PublicAPIStub(channel).GetNodeState(
+            qsc_pb2.GetNodeStateReq(), timeout=timeout).info
+    except Exception:
+        return None
+    finally:
+        if channel is not None:
+            channel.close()
+
+
+def fetch_nodes(stub, nodes, aliases=None, pushed=None, timeout=None):
+    """Inventory rows, with remote APIs probed side by side.
+
+    Each verdict used to cost a full 3 x RPC_TIMEOUT retry budget in turn, so a
+    single unreachable node held the page for 45 s and two held it for 90 s. The
+    probes now run together and are given one short attempt: what matters on this
+    page is whether the node answers now, not a retry ladder.
+    """
     aliases = aliases or {}
     pushed = pushed or {}
+    timeout = PEER_PROBE_TIMEOUT if timeout is None else timeout
     stats = stub.GetPeersStat(qsc_pb2.GetPeersStatReq(), timeout=RPC_TIMEOUT)
     by_addr, by_ip = {}, {}
     for item in stats.peers_stat:
@@ -1152,7 +1385,20 @@ def fetch_nodes(stub, nodes, aliases=None, pushed=None):
         by_addr['%s:%s' % (ip, item.port)] = item
         by_ip.setdefault(ip, item)
     rows = []
-    for node in nodes or []:
+    inventory = list(nodes or [])
+    probed = {}
+    targets = [(index, node['api']) for index, node in enumerate(inventory)
+               if node.get('api') and not node.get('status') and not node.get('self')]
+    if targets:
+        with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
+            pending = {pool.submit(_probe_node_api, api, timeout): index
+                       for index, api in targets}
+            for future in as_completed(pending):
+                try:
+                    probed[pending[future]] = future.result()
+                except Exception:
+                    probed[pending[future]] = None
+    for index, node in enumerate(inventory):
         name = node.get('name', '?')
         role = node.get('role', '')
         endpoint = node.get('endpoint') or node.get('p2p') or '-'
@@ -1162,21 +1408,11 @@ def fetch_nodes(stub, nodes, aliases=None, pushed=None):
             rows.append((name, role, ip, endpoint, 'this node', info.block_height,
                          _hex(info.block_last_hash), info.version))
             continue
-        api = node.get('api')
-        if api and not node.get('status'):
-            channel = None
-            try:
-                channel = grpc.insecure_channel(api)
-                info = rpc_call(qsc_pb2_grpc.PublicAPIStub(channel).GetNodeState,
-                                qsc_pb2.GetNodeStateReq()).info
-                rows.append((name, role, ip, endpoint, 'connected', info.block_height,
-                             _hex(info.block_last_hash), info.version))
-                continue
-            except Exception:
-                pass
-            finally:
-                if channel is not None:
-                    channel.close()
+        info = probed.get(index)
+        if info is not None:
+            rows.append((name, role, ip, endpoint, 'connected', info.block_height,
+                         _hex(info.block_last_hash), info.version))
+            continue
         stat = by_addr.get(endpoint)
         if stat is None and node.get('observed_ip'):
             stat = by_ip.get(node['observed_ip'])
@@ -1197,7 +1433,12 @@ def fetch_nodes(stub, nodes, aliases=None, pushed=None):
         else:
             rows.append((name, role, ip, endpoint, node.get('status', 'not visible'),
                          '-', '-', ''))
-    return [tuple(_escape(value) for value in row) for row in rows]
+    out = []
+    for row in rows:
+        cells = [_escape(value) for value in row]
+        cells[6] = _hash_span(row[6])
+        out.append(tuple(cells))
+    return out
 
 
 def _decode_address(text):
@@ -1249,14 +1490,19 @@ def probe_local_nodes(nodes, timeout=0.4):
 def fetch_finality_set(stub, local_names=None):
     """Active validator set, quorum and stake threshold, straight from the chain.
 
-    The registry is committed under a reserved address, so it is read through
+    The registry is committed under a reserved address that moves once when the
+    state-tree hash changes (``registry_address_at``), so it is read through
     GetAccountProof rather than a dedicated RPC; stake comes from each entry's
-    address state. Both move with membership changes, so a join or leave is
-    reflected on the next block.
+    address state and the threshold from the height-dependent schedule. Both
+    move with membership changes, so a join or leave is reflected on the next
+    block. Deregistered or slashed keys stay in the registry but not in the
+    active set.
     """
+    height = int(rpc_call(stub.GetHeight, qsc_pb2.GetHeightReq()).height)
     resp = rpc_call(stub.GetAccountProof,
-                    qsc_pb2.GetAccountProofReq(address=POS_REGISTRY_ADDRESS))
+                    qsc_pb2.GetAccountProofReq(address=registry_address_at(height)))
     registry = registry_from_value(bytes(resp.value)) if resp.found else None
+    minimum = int(pos.min_stake_at(height + 1))
     entries = []
     for entry in (registry.entries if registry is not None else []):
         address = bytes(entry.address)
@@ -1266,10 +1512,12 @@ def fetch_finality_set(stub, local_names=None):
             staked = int(state.staked_balance)
         except Exception:
             staked = 0
+        active = entry_is_active(entry, height + 1)
         entries.append({'key_id': entry.key_id or address_to_string(address)[:12],
                         'address': address_to_string(address),
                         'staked': staked,
-                        'eligible': staked >= int(pos.MIN_STAKE)})
+                        'attester_only': bool(entry.attester_only),
+                        'eligible': active and staked >= minimum})
     eligible = [entry for entry in entries if entry['eligible']]
     total = sum(entry['staked'] for entry in eligible)
     count = len(eligible)
@@ -1281,10 +1529,29 @@ def fetch_finality_set(stub, local_names=None):
         'quorum': max(1, (2 * count + 2) // 3),
         'stake_total': total,
         'stake_needed': (2 * total + 2) // 3 if total else 0,
-        'min_stake': int(pos.MIN_STAKE),
+        'min_stake': minimum,
         'local': local_here,
         'height': int(resp.block_number),
     }
+
+
+def peer_roles(stub):
+    """Role of each registered key, from the on-chain registry.
+
+    A key at or above the minimum stake can propose and is a validator, even if
+    it joined as an attester. A validator key below the minimum stake is still
+    a validator node; only a key that registered as an attester and holds no
+    eligible bond is an attester. An empty map (registry unreadable) leaves
+    every peer unidentified.
+    """
+    try:
+        finality = fetch_finality_set(stub)
+    except Exception:
+        return {}
+    return {entry['key_id']: ('validator'
+                              if entry['eligible'] or not entry['attester_only']
+                              else 'attester')
+            for entry in finality['entries'] if entry['key_id']}
 
 
 def fetch_staking(stub, validators, roles=None):
@@ -1343,19 +1610,30 @@ def fetch_wallet(stub, address_text):
         'staked': _qsc(state.staked_balance),
         'unbonding': _qsc(state.unbonding_balance),
         'unbonding_height': state.unbonding_height,
+        'pending_reward': _qsc(state.pending_reward),
         'tx_count': state.transaction_hash_count,
     }
 
 
-def fetch_richlist(stub, limit=100, max_accounts=5000):
+def fetch_richlist(stub, limit=100, max_accounts=5000, timeout=None):
     after = b''
     accounts = []
     while len(accounts) < max_accounts:
+        # One attempt, not the generic retry ladder: the build already repeats
+        # every few minutes, and a page that just took minutes to scan must not
+        # be attempted twice more.
         page = rpc_call(stub.GetStateSnapshot,
-            qsc_pb2.GetStateSnapshotReq(after=after, limit=1000), timeout=RPC_TIMEOUT)
+            qsc_pb2.GetStateSnapshotReq(after=after, limit=1000),
+            timeout=timeout or RICHLIST_TIMEOUT, retries=1)
         for item in page.accounts:
             try:
-                primary = account_primary_from_value(bytes(item.value), bytes(item.address))
+                address = bytes(item.address)
+                if not any(address):
+                    # The all-zero address is the node's un-mined mining-pool
+                    # account; it is a node sink, not a holder, so it is left
+                    # out of the rich list even though it carries a balance.
+                    continue
+                primary = account_primary_from_value(bytes(item.value), address)
                 if primary is None:
                     continue
                 state = qsc_pb2.OptimizedAddressState()
@@ -1364,7 +1642,7 @@ def fetch_richlist(stub, limit=100, max_accounts=5000):
                 except Exception:
                     state = qsc_pb2.MultiSigAddressState()
                     state.ParseFromString(primary)
-                accounts.append((int(state.balance), bytes(item.address).hex()))
+                accounts.append((int(state.balance), address.hex()))
             except Exception:
                 continue
         if page.done:
@@ -1377,29 +1655,46 @@ def fetch_richlist(stub, limit=100, max_accounts=5000):
 
 
 RPC_TIMEOUT = int(os.environ.get('QSC_RPC_TIMEOUT', '60'))
+# The node serves GetStateSnapshot by scanning the whole state store, so on a
+# small validator host the page can take over a minute (600 MB state, ~100 s
+# measured on validator-f) and longer when it has to wait behind a block being
+# applied (block times there average ~5 min). The rich list is only ever built
+# in the background, so it waits that long instead of inheriting the interactive
+# timeout, which made every build fail on this node.
+RICHLIST_TIMEOUT = int(os.environ.get('QSC_EXPLORER_RICHLIST_TIMEOUT', '300'))
+# The rich list scans the whole state store through GetStateSnapshot. On a
+# small host with a single public API worker (validator-f has 1) that scan
+# holds the node's only RPC thread for minutes and makes the node unhealthy.
+# Set QSC_EXPLORER_RICHLIST=0 to turn the background build off on such a host;
+# the public explorer keeps it on.
+RICHLIST_ENABLED = os.environ.get('QSC_EXPLORER_RICHLIST', '1').strip().lower() not in (
+    '0', 'false', 'no', 'off')
+# Remote node APIs on the Peers page: probed together, one short attempt each.
+PEER_PROBE_TIMEOUT = float(os.environ.get('QSC_EXPLORER_PEER_TIMEOUT', '3'))
 RPC_RETRIES = int(os.environ.get('QSC_RPC_RETRIES', '3'))
 TRANSIENT_RPC = {grpc.StatusCode.DEADLINE_EXCEEDED, grpc.StatusCode.UNAVAILABLE,
                  grpc.StatusCode.RESOURCE_EXHAUSTED}
 
 
-def rpc_call(fn, *args, **kwargs):
+def rpc_call(fn, *args, retries=None, **kwargs):
     kwargs.setdefault('timeout', RPC_TIMEOUT)
+    attempts = retries or RPC_RETRIES
     last = None
-    for attempt in range(RPC_RETRIES):
+    for attempt in range(attempts):
         try:
             return fn(*args, **kwargs)
         except grpc.RpcError as exc:
             last = exc
             if exc.code() not in TRANSIENT_RPC:
                 raise
-            if attempt + 1 < RPC_RETRIES:
+            if attempt + 1 < attempts:
                 time.sleep(0.75 * (attempt + 1))
     raise last
 
 
 def create_app(stub, refresh_seconds=5, wallet_url=None,
                peer_aliases=None, peer_default_alias=None, consensus_mode='unknown',
-               nodes=None, push_token=None, validators=None):
+               nodes=None, push_token=None, validators=None, local_key_ids=None):
     app = Flask(__name__)
 
     @app.after_request
@@ -1432,6 +1727,9 @@ def create_app(stub, refresh_seconds=5, wallet_url=None,
     # a staking form.
     local_cache = {'ts': 0.0, 'names': set()}
     local_lock = threading.Lock()
+    # The node config names the validator key running on this host; it may not
+    # appear in pos_validators (the new chain seeds the registry instead).
+    self_ids = {str(key_id) for key_id in (local_key_ids or ()) if key_id}
 
     def local_node_names():
         with local_lock:
@@ -1441,7 +1739,7 @@ def create_app(stub, refresh_seconds=5, wallet_url=None,
                 except Exception:
                     local_cache['names'] = set()
                 local_cache['ts'] = time.time()
-            return set(local_cache['names'])
+            return set(local_cache['names']) | self_ids
 
     def managed_validators():
         names = local_node_names()
@@ -1470,7 +1768,7 @@ def create_app(stub, refresh_seconds=5, wallet_url=None,
     @app.route('/')
     def index():
         try:
-            data = fetch_stats(stub, consensus_mode)
+            data = fetch_stats_cached(stub, consensus_mode)
         except Exception as exc:
             data = {'error': 'RPC unavailable: %s' % exc, 'state': 'ERROR', 'synced': False,
                     'network_id': '-', 'version': '-', 'height': '-', 'finalized_height': '-',
@@ -1506,7 +1804,7 @@ def create_app(stub, refresh_seconds=5, wallet_url=None,
     @app.route('/api/stats')
     def api_stats():
         try:
-            return jsonify(fetch_stats(stub, consensus_mode))
+            return jsonify(fetch_stats_cached(stub, consensus_mode))
         except Exception as exc:
             return jsonify({'error': str(exc)}), 503
 
@@ -1514,7 +1812,8 @@ def create_app(stub, refresh_seconds=5, wallet_url=None,
     def blocks():
         try:
             body = '<h2>Blocks</h2>' + _table(
-                ('Height', 'Hash', 'Timestamp', 'Txs'), fetch_blocks(stub))
+                ('Height', 'Hash', 'Timestamp', 'Txs'),
+                cached_page('blocks', lambda: fetch_blocks(stub)))
         except Exception as exc:
             body = '<div class="banner">%s</div>' % _escape(exc)
         return _layout('blocks', refresh_seconds, body)
@@ -1524,7 +1823,7 @@ def create_app(stub, refresh_seconds=5, wallet_url=None,
         try:
             body = '<h2>Transactions</h2>' + _table(
                 ('Height', 'Type', 'Hash', 'From', 'Fee', 'Size'),
-                _tx_rows(stub, confirmed=True))
+                cached_page('transactions', lambda: _tx_rows(stub, confirmed=True)))
         except Exception as exc:
             body = '<div class="banner">%s</div>' % _escape(exc)
         return _layout('transactions', refresh_seconds, body)
@@ -1534,24 +1833,37 @@ def create_app(stub, refresh_seconds=5, wallet_url=None,
         try:
             body = '<h2>Unconfirmed transactions</h2>' + _table(
                 ('Height', 'Type', 'Hash', 'From', 'Fee', 'Size'),
-                _tx_rows(stub, confirmed=False))
+                cached_page('unconfirmed', lambda: _tx_rows(stub, confirmed=False)))
         except Exception as exc:
             body = '<div class="banner">%s</div>' % _escape(exc)
         return _layout('unconfirmed', refresh_seconds, body)
 
     @app.route('/peers')
     def peers():
+        def snapshot():
+            with pushed_lock:
+                pushed_snapshot = dict(pushed_nodes)
+            roles = peer_roles(stub)
+            return (fetch_nodes(stub, nodes, peer_aliases, pushed_snapshot),
+                    fetch_peers(stub, peer_aliases, peer_default_alias, nodes, roles))
         try:
+            node_rows, peer_rows = cached_page('peers', snapshot)
             sections = []
             if nodes:
-                with pushed_lock:
-                    pushed_snapshot = dict(pushed_nodes)
-                sections.append('<h2>Nodes</h2>' + _table(
+                sections.append('<h2>Node inventory</h2>' + _table(
                     ('Node', 'Role', 'IP', 'P2P', 'Status', 'Height', 'Last block', 'Version'),
-                    fetch_nodes(stub, nodes, peer_aliases, pushed_snapshot)))
-            sections.append('<h2>Peers</h2>' + _table(
-                ('Peer', 'IP', 'Status', 'Height', 'Last block', 'Version'),
-                fetch_peers(stub, peer_aliases, peer_default_alias, nodes)))
+                    node_rows))
+            sections.append('<h2>Peers</h2>')
+            for role, heading in (('validator', 'Validators'),
+                                  ('attester', 'Attesters'),
+                                  ('node', 'Unidentified peers')):
+                rows = [row for row in peer_rows if row['role'] == role]
+                if not rows:
+                    continue
+                sections.append('<h3>%s</h3>' % heading + _table(
+                    ('Peer', 'IP', 'Status', 'Height', 'Last block', 'Version'),
+                    [(row['label'], row['ip'], row['status'], row['height'],
+                      row['hash'], row['version']) for row in rows]))
             body = ''.join(sections)
         except Exception as exc:
             body = '<div class="banner">%s</div>' % _escape(exc)
@@ -1594,12 +1906,16 @@ def create_app(stub, refresh_seconds=5, wallet_url=None,
 
     @app.route('/richlist')
     def richlist():
+        if not RICHLIST_ENABLED:
+            body = ('<div class="panel empty">The rich list is turned off on this '
+                    'node. Use the public explorer for the rich list.</div>')
+            return _layout('richlist', 0, body)
         with richlist_lock:
             rows = list(richlist_cache['rows'])
         if rows:
             body = '<h2>Rich list</h2>' + _table(
                 ('Rank', 'Address', 'Balance'), [
-                    (index + 1, _escape(address), _escape(balance))
+                    (index + 1, _address_link(address), _escape(balance))
                     for index, (address, balance) in enumerate(rows)])
             refresh = 0
         else:
@@ -1608,15 +1924,23 @@ def create_app(stub, refresh_seconds=5, wallet_url=None,
             refresh = 5
         return _layout('richlist', refresh, body)
 
+    def staking_snapshot():
+        rows = fetch_staking(stub, managed_validators(), role_by_name)
+        try:
+            finality = fetch_finality_set(stub, local_node_names())
+        except Exception as exc:
+            finality = {'error': str(exc)}
+        return rows, finality
+
     @app.route('/staking')
     def staking():
-        rows = fetch_staking(stub, managed_validators(), role_by_name)
+        rows, finality = cached_page('staking', staking_snapshot)
         if rows:
             table = _table(
                 ('Validator', 'Role', 'Address', 'Balance', 'Staked', 'Min stake',
                  'Unbonding', 'Ready at', 'Pending reward', 'Status'), [
                     (_escape(row['name']), _escape(row['role']),
-                     '<span class="hash">%s</span>' % _escape(row['address']),
+                     _address_link(row['address']),
                      _escape(row['balance']), _escape(row['staked']),
                      _escape(row['min_stake']), _escape(row['unbonding']),
                      _escape(row['unbonding_height']), _escape(row['pending_reward']),
@@ -1659,10 +1983,6 @@ def create_app(stub, refresh_seconds=5, wallet_url=None,
                 '<button type="submit">Sign &amp; send</button></form>'
                 '<div id="staking-result" class="muted"></div>'
                 '<div id="staking-hint" class="muted"></div>' % (hint, options))
-        try:
-            finality = fetch_finality_set(stub, local_node_names())
-        except Exception as exc:
-            finality = {'error': str(exc)}
         if finality.get('error'):
             health = ('<div class="panel empty">Finality data unavailable: %s</div>'
                       % _escape(finality['error']))
@@ -1810,12 +2130,13 @@ def create_app(stub, refresh_seconds=5, wallet_url=None,
             try:
                 info = fetch_wallet(stub, address)
                 lookup += _table(('Field', 'Value'), [
-                    ('Address', _escape(info['address'])),
+                    ('Address', _hash_span(info['address'])),
                     ('Balance', _escape(info['balance'])),
                     ('Nonce', _escape(info['nonce'])),
                     ('Staked', _escape(info['staked'])),
                     ('Unbonding', _escape(info['unbonding'])),
                     ('Unbonding height', _escape(info['unbonding_height'])),
+                    ('Pending reward', _escape(info['pending_reward'])),
                     ('Transaction count', _escape(info['tx_count'])),
                 ])
                 if wallet_url:
@@ -1874,16 +2195,32 @@ def create_app(stub, refresh_seconds=5, wallet_url=None,
 
     def _warm_richlist():
         while True:
+            delay = 300
             try:
                 rows = fetch_richlist(stub)
                 with richlist_lock:
                     richlist_cache['rows'] = rows
                     richlist_cache['ts'] = time.time()
+            except Exception as exc:
+                # Silence here hid a rich list that could never build: say why,
+                # once per cycle, in the container log, and try again soon.
+                print('rich list build failed: %s' % exc, flush=True)
+                delay = 60
+            time.sleep(delay)
+
+    def _warm_stats():
+        # Keep the dashboard's cache warm so the first page view after a restart
+        # never waits on six RPCs against a busy node.
+        while True:
+            try:
+                _refresh_stats(stub, consensus_mode)
             except Exception:
                 pass
-            time.sleep(300)
+            time.sleep(STATS_TTL)
 
-    threading.Thread(target=_warm_richlist, daemon=True).start()
+    if RICHLIST_ENABLED:
+        threading.Thread(target=_warm_richlist, daemon=True).start()
+    threading.Thread(target=_warm_stats, daemon=True).start()
 
     return app
 
@@ -1920,14 +2257,18 @@ def main():
     channel = channel('%s:%d' % (args.rpc_host, args.rpc_port))
     consensus_mode = 'unknown'
     validators = []
+    local_key_ids = []
     if args.config:
         try:
             with open(os.path.expanduser(args.config)) as config_file:
                 node_config = yaml.safe_load(config_file) or {}
             if node_config.get('pos_enabled'):
-                consensus_mode = 'PoS (validator)'
+                consensus_mode = 'BDPoS (validator)'
             else:
-                consensus_mode = 'PoS (follower)'
+                consensus_mode = 'BDPoS (follower)'
+            proposer_id = str(node_config.get('pos_proposer_id') or '').strip()
+            if proposer_id:
+                local_key_ids.append(proposer_id)
             for entry in node_config.get('pos_validators') or []:
                 if isinstance(entry, dict) and entry.get('address'):
                     validators.append({'id': entry.get('key_id') or '',
@@ -1954,7 +2295,8 @@ def main():
                      consensus_mode=consensus_mode,
                      nodes=nodes,
                      push_token=args.publish_token,
-                     validators=validators)
+                     validators=validators,
+                     local_key_ids=local_key_ids)
     if args.publish_to:
         if not args.publish_token:
             raise SystemExit('--publish-to needs --publish-token or QSC_NODES_PUSH_TOKEN')
